@@ -11,7 +11,7 @@ ads, and no vendor account.
 
 ## Download
 
-Get the latest files from [Releases](../../releases/latest). All Android
+Get the latest files from [Releases](https://github.com/vtuli8709/nookstead-player/releases/latest). All Android
 artifacts are signed release builds (same signing key for future updates).
 
 | App | File | Version |
