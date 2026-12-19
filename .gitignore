@@ -1,0 +1,21 @@
+# Secrets and local machine state
+keystore.properties
+*.keystore
+*.jks
+local.properties
+*.apk
+*.aab
+*.log
+
+# Build output / dependencies
+node_modules/
+dist/
+.gradle/
+.kotlin/
+build/
+.idea/
+*.iml
+
+# OS
+.DS_Store
+Thumbs.db

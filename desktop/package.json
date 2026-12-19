@@ -1,0 +1,40 @@
+{
+  "name": "nookstead",
+  "productName": "Nookstead Player",
+  "version": "1.0.4",
+  "description": "Nookstead Player: enter a URL, extract eligible media stream URLs with channel name, play in-app. Neutral network inspection; authorized use only.",
+  "main": "main.js",
+  "private": true,
+  "license": "MIT",
+  "author": "vtuli8709",
+  "scripts": {
+    "start": "electron .",
+    "test": "node test/schema.check.js && node test/lan-sync.check.js",
+    "pack": "electron-builder --dir",
+    "dist": "electron-builder --win nsis --publish never"
+  },
+  "dependencies": {
+    "dashjs": "^4.7.4",
+    "electron-updater": "^6.8.11",
+    "hls.js": "^1.5.17",
+    "qrcode": "^1.5.4"
+  },
+  "devDependencies": {
+    "electron": "33.4.11",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "com.nookstead.player",
+    "productName": "Nookstead Player",
+    "artifactName": "Nookstead-Player-${version}-Setup-${arch}.${ext}",
+    "win": {
+      "target": "nsis"
+    },
+    "publish": [
+      {
+        "provider": "generic",
+        "url": "https://github.com/vtuli8709/nookstead-player/releases/latest/download/"
+      }
+    ]
+  }
+}

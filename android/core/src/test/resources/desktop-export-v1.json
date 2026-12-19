@@ -1,0 +1,83 @@
+{
+  "schemaVersion": 1,
+  "exportedAt": "2026-12-13T02:24:23.087Z",
+  "device": {
+    "name": "DESKTOP-7",
+    "app": "Nookstead Player",
+    "version": "1.0.0"
+  },
+  "categories": [
+    "Entertainment",
+    "Financial",
+    "General",
+    "Kids",
+    "Local",
+    "Movies",
+    "Music",
+    "News",
+    "Religious",
+    "Specialized",
+    "Sport",
+    "Tele Shopping",
+    "Weather"
+  ],
+  "channels": [
+    {
+      "id": "ch-custom",
+      "url": "https://cdn.example.com/custom.m3u8",
+      "type": "HLS",
+      "title": "Auto Name",
+      "channelName": "Auto Name",
+      "pageTitle": "",
+      "pageUrl": "",
+      "origin": "",
+      "referer": "",
+      "source": "",
+      "category": "Kids",
+      "savedAt": "2026-12-12T11:00:00.000Z",
+      "updatedAt": "2026-12-12T12:00:00.000Z",
+      "deletedAt": null,
+      "customTitle": true,
+      "customCategory": true,
+      "health": {
+        "state": "live",
+        "checkedAt": "2026-12-12T12:05:00.000Z",
+        "httpStatus": 200,
+        "kind": "live",
+        "reason": "live playlist"
+      }
+    },
+    {
+      "id": "ch-general",
+      "url": "https://cdn.example.com/general.m3u8",
+      "type": "DASH",
+      "title": "General",
+      "channelName": "",
+      "pageTitle": "",
+      "pageUrl": "",
+      "origin": "",
+      "referer": "",
+      "source": "",
+      "category": "General",
+      "savedAt": "2026-12-12T10:30:00.000Z",
+      "updatedAt": "2026-12-12T11:00:00.000Z",
+      "deletedAt": null
+    },
+    {
+      "id": "ch-gone",
+      "url": "https://cdn.example.com/gone.m3u8",
+      "type": "HLS",
+      "title": "Gone",
+      "channelName": "",
+      "pageTitle": "",
+      "pageUrl": "",
+      "origin": "",
+      "referer": "",
+      "source": "",
+      "category": "News",
+      "savedAt": "2026-12-12T09:00:00.000Z",
+      "updatedAt": "2026-12-12T10:00:00.000Z",
+      "deletedAt": "2026-12-12T10:00:00.000Z"
+    }
+  ]
+}

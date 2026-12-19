@@ -1,0 +1,22 @@
+{
+  "manifest_version": 2,
+  "name": "Nookstead Stream Capture",
+  "version": "0.1.0",
+  "description": "Sends media stream URLs to Nookstead Player on this phone. For authorized use only.",
+  "permissions": [
+    "webRequest",
+    "storage",
+    "<all_urls>",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "scripts": ["background.js"],
+    "persistent": false
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "nookstead-capture@vtuli8709",
+      "strict_min_version": "112.0"
+    }
+  }
+}
