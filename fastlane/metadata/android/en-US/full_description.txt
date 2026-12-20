@@ -1,0 +1,11 @@
+Nookstead Player is a local-first media library and player for stream URLs you own or are authorized to access.
+
+Features:
+* Keep a personal channel library with custom names, categories and flags.
+* Play HLS and DASH live streams, with picture-in-picture on supported devices.
+* Sync between devices over your local network, through a JSON file, or optionally through your own Supabase project (off by default).
+* Check channel health (live, expired, restricted) on the device. Health is never synced.
+* Import and export M3U and JSON channel lists.
+* No telemetry, no analytics, no ads and no vendor account.
+
+Pair the phone app with the Nookstead Player desktop app on the same network by scanning the QR code or entering the desktop address and the six-digit pairing code. The library stays on your devices and only leaves them when you choose a sync method.

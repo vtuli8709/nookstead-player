@@ -1,0 +1,7 @@
+0.2.2
+- First public release.
+- Settings moved next to Delete expired / Delete restricted in the library toolbar.
+- App-wide immersive full-screen; status and navigation bars stay hidden.
+- Live badges and separate cleanup actions for expired and restricted channels.
+- Picture-in-picture 16:9 video-only playback and a half-screen player with the library below.
+- Tap a channel to play; long-press for details.
