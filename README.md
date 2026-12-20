@@ -150,8 +150,10 @@ for details.
 - **Desktop:** distributed here on GitHub Releases (unsigned installer).
 - **Android phone:** signed APK here and AAB ready for Google Play; Play
   Console listing is not published yet.
-- **Fire TV:** signed APK here and AAB ready for Amazon Appstore; store
-  listing is not published yet.
+- **Fire TV:** distributed here on GitHub Releases as a signed sideload
+  APK (`Nookstead-Player-0.1.0-firetv.apk`); the AAB is also ready. Amazon
+  Appstore submission is blocked pending Amazon developer identity
+  verification, so no store listing yet.
 - **Firefox extension (Stream URL Extractor):** listed on addons.mozilla.org
   (1.4.1). The Android capture extension is not listed yet.
 
