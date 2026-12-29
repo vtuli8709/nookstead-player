@@ -1,6 +1,8 @@
 package com.vtuli8709.nookstead.mobile
 
+import android.content.pm.ActivityInfo
 import android.view.ViewGroup
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.foundation.Canvas
@@ -83,12 +85,27 @@ fun PlayerScreen(
     val context = LocalContext.current
     val activity = context.findActivity()
     val inPip = activity?.inPipState == true
+    var lockEnabled by remember { mutableStateOf(false) }
+    LaunchedEffect(lockEnabled) {
+        val act = context.findActivity()
+        if (act != null) {
+            act.requestedOrientation = if (lockEnabled) {
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
+            if (lockEnabled) {
+                act.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                act.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        }
+    }
     var error by remember { mutableStateOf<String?>(null) }
     var buffering by remember { mutableStateOf(true) }
     var playing by remember { mutableStateOf(true) }
     var controlsVisible by remember { mutableStateOf(true) }
     var controlsTick by remember { mutableStateOf(0) }
-    var retryTick by remember { mutableStateOf(0) }
 
     val player = remember {
         ExoPlayer.Builder(context).build().apply {
@@ -134,7 +151,8 @@ fun PlayerScreen(
         onDispose { activity?.pipWanted = false }
     }
 
-    LaunchedEffect(channel.id, channel.url, retryTick) {
+    // Player loads once when composable is attached; retry is handled via the Retry button below.
+    LaunchedEffect(channel.id, channel.url) {
         error = null
         buffering = true
         android.util.Log.i("NooksteadPlayer", "loading " + channel.id + " " + displayTitle(channel))
@@ -205,7 +223,7 @@ fun PlayerScreen(
                 Text(message, style = MaterialTheme.typography.bodyLarge, color = Color.White)
                 Spacer(Modifier.height(16.dp))
                 Row {
-                    Button(onClick = { retryTick++ }) { Text("Retry") }
+                    Button(onClick = { player.stop(); player.prepare() }) { Text("Retry") }
                     Spacer(Modifier.height(8.dp))
                     Button(onClick = {
                         player.stop()
@@ -287,7 +305,7 @@ fun PlayerScreen(
                     ) { PlayerIcon(PlayerIconKind.Next, "Next channel") }
                 }
                 Row(
-                    modifier = Modifier.fillMaxWidth(0.66f),
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     if (activity != null && activity.pipSupported) {
@@ -296,6 +314,13 @@ fun PlayerScreen(
                             modifier = Modifier.weight(1f).height(44.dp),
                             shape = RoundedCornerShape(50)
                         ) { PlayerIcon(PlayerIconKind.Pip, "Picture in picture") }
+                    }
+                    FilledTonalButton(
+                        onClick = { lockEnabled = !lockEnabled },
+                        modifier = Modifier.weight(1f).height(44.dp),
+                        shape = RoundedCornerShape(50)
+                    ) {
+                        Text(if (lockEnabled) "\uD83D\uDD12" else "\uD83D\uDD13")
                     }
                     FilledTonalButton(
                         onClick = { controlsTick++; onToggleExpanded() },

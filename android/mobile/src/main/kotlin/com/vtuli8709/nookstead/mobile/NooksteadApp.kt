@@ -2,12 +2,20 @@ package com.vtuli8709.nookstead.mobile
 
 import android.Manifest
 import android.content.Intent
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
@@ -18,12 +26,15 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -33,12 +44,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -49,6 +61,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -65,6 +78,8 @@ import com.vtuli8709.nookstead.core.sync.JoinQr
 import com.vtuli8709.nookstead.core.sync.PairQr
 import com.vtuli8709.nookstead.core.sync.PairQrPayload
 import com.vtuli8709.nookstead.core.sync.SyncException
+import com.vtuli8709.nookstead.mobile.browser.BrowserScreen
+import com.vtuli8709.nookstead.mobile.browser.StreamDetector
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -73,7 +88,56 @@ import java.io.IOException
 
 private const val PUBLIC_UPDATE_FEED = "https://github.com/vtuli8709/nookstead-player/releases/latest/download"
 
-enum class Screen { Pair, Library, Settings }
+/** Soft light color scheme for the whole app UI. */
+private val NooksteadColorScheme = lightColorScheme(
+    primary = Color(0xFF5B6FD6),
+    onPrimary = Color(0xFFFFFFFF),
+    primaryContainer = Color(0xFFDDE3FF),
+    onPrimaryContainer = Color(0xFF1A2552),
+    secondary = Color(0xFF4F8A8B),
+    onSecondary = Color(0xFFFFFFFF),
+    secondaryContainer = Color(0xFFD7F0F0),
+    onSecondaryContainer = Color(0xFF163536),
+    tertiary = Color(0xFFB06A7A),
+    onTertiary = Color(0xFFFFFFFF),
+    tertiaryContainer = Color(0xFFFBE1E6),
+    onTertiaryContainer = Color(0xFF3E1D25),
+    background = Color(0xFFF7F8FC),
+    onBackground = Color(0xFF1C2230),
+    surface = Color(0xFFFFFFFF),
+    onSurface = Color(0xFF1C2230),
+    surfaceVariant = Color(0xFFEEF1F7),
+    onSurfaceVariant = Color(0xFF556070),
+    outline = Color(0xFFD4DAE6)
+)
+
+enum class Screen { Pair, Library, Settings, Browser }
+
+private data class SharedPlayLink(
+    val url: String,
+    val title: String = "",
+    val referer: String = "",
+    val origin: String = "",
+    val type: String = ""
+)
+
+private fun parsePlayLink(text: String): SharedPlayLink? {
+    return try {
+        val uri = android.net.Uri.parse(text)
+        if (uri.scheme != "nookstead" || uri.host != "play") return null
+        val url = uri.getQueryParameter("url").orEmpty().trim()
+        if (!(url.startsWith("http://") || url.startsWith("https://"))) return null
+        SharedPlayLink(
+            url = url,
+            title = uri.getQueryParameter("title").orEmpty(),
+            referer = uri.getQueryParameter("referer").orEmpty(),
+            origin = uri.getQueryParameter("origin").orEmpty(),
+            type = uri.getQueryParameter("type").orEmpty()
+        )
+    } catch (_: Throwable) {
+        null
+    }
+}
 
 @Composable
 fun NooksteadApp(incoming: String? = null) {
@@ -81,9 +145,12 @@ fun NooksteadApp(incoming: String? = null) {
     val state = remember { NooksteadState.get(context) }
     var screen by remember { mutableStateOf(if (state.pairing == null) Screen.Pair else Screen.Library) }
     var prefill by remember { mutableStateOf<PairQrPayload?>(null) }
+    var pendingPlayId by remember { mutableStateOf<String?>(null) }
+    var browserUrl by remember { mutableStateOf<String?>(null) }
 
     // A nookstead:// link from a QR scan or browser: join an existing
     // connection, or prefill the pair screen with the desktop's address/code.
+    // An http(s) link (shared from another app) is saved and played.
     LaunchedEffect(incoming) {
         val text = incoming ?: return@LaunchedEffect
         val join = JoinQr.decode(text)
@@ -99,6 +166,37 @@ fun NooksteadApp(incoming: String? = null) {
             if (pair != null) {
                 prefill = pair
                 screen = Screen.Pair
+            } else {
+                val play = parsePlayLink(text)
+                if (play != null) {
+                    try {
+                        val channel = state.upsertSharedChannel(
+                            url = play.url,
+                            title = play.title,
+                            referer = play.referer,
+                            origin = play.origin,
+                            type = play.type
+                        )
+                        pendingPlayId = channel.id
+                        screen = Screen.Library
+                    } catch (_: Throwable) {
+                    }
+                } else if (text.startsWith("http://") || text.startsWith("https://") || text.contains("http://") || text.contains("https://")) {
+                    val shared = StreamDetector.extractShareUrl(text)
+                    if (shared != null && StreamDetector.looksLikeDirectMedia(shared)) {
+                        // A direct stream link: save it and start playing right away.
+                        try {
+                            val channel = state.upsertSharedUrl(text)
+                            pendingPlayId = channel.id
+                            screen = Screen.Library
+                        } catch (_: Throwable) {
+                        }
+                    } else if (shared != null) {
+                        // A shared web page: open it in the built-in browser to find its streams.
+                        browserUrl = shared
+                        screen = Screen.Browser
+                    }
+                }
             }
         }
     }
@@ -108,18 +206,66 @@ fun NooksteadApp(incoming: String? = null) {
         if (BridgePrefs.isOn(context)) BridgeService.start(context)
     }
 
-    MaterialTheme(colorScheme = darkColorScheme()) {
-        Surface(
-            modifier = Modifier.fillMaxSize(),
-            color = MaterialTheme.colorScheme.background
+    MaterialTheme(colorScheme = NooksteadColorScheme) {
+        // Black behind the display cutout (camera notch) so the cutout area is
+        // always black, especially in landscape / full-screen player mode.
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
         ) {
-            when (screen) {
-                Screen.Pair -> PairScreen(state, prefill) {
-                    prefill = null
-                    screen = Screen.Library
+            // The window draws edge to edge behind the status bar and camera
+            // cutout; keep all UI below the cutout (and clear of it in landscape)
+            // so nothing sits under the front camera.
+            Surface(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .windowInsetsPadding(WindowInsets.displayCutout),
+                color = MaterialTheme.colorScheme.background
+            ) {
+                AnimatedContent(
+                    targetState = screen,
+                    transitionSpec = {
+                        (fadeIn(animationSpec = androidx.compose.animation.core.tween(220)) +
+                            slideInHorizontally(animationSpec = androidx.compose.animation.core.tween(220)) { it / 8 }) togetherWith
+                            (fadeOut(animationSpec = androidx.compose.animation.core.tween(180)) +
+                                slideOutHorizontally(animationSpec = androidx.compose.animation.core.tween(180)) { -it / 8 })
+                    },
+                    label = "screen"
+                ) { target ->
+                    when (target) {
+                        Screen.Pair -> PairScreen(
+                            state = state,
+                            initial = prefill,
+                            onPaired = {
+                                prefill = null
+                                screen = Screen.Library
+                            },
+                            onOpenBrowser = {
+                                prefill = null
+                                screen = Screen.Browser
+                            }
+                        )
+                        Screen.Library -> LibraryScreen(
+                            state,
+                            pendingPlayId = pendingPlayId,
+                            onPlayedIncoming = { pendingPlayId = null },
+                            onSettings = { screen = Screen.Settings },
+                            onOpenBrowser = { screen = Screen.Browser }
+                        )
+                        Screen.Settings -> SettingsScreen(state, onBack = { screen = Screen.Library }) { screen = Screen.Pair }
+                        Screen.Browser -> BrowserScreen(
+                            state = state,
+                            initialUrl = browserUrl,
+                            onBack = { screen = Screen.Library },
+                            onPlay = { id ->
+                                pendingPlayId = id
+                                screen = Screen.Library
+                            },
+                            onUrlChange = { url -> browserUrl = url }
+                        )
+                    }
                 }
-                Screen.Library -> LibraryScreen(state, onSettings = { screen = Screen.Settings })
-                Screen.Settings -> SettingsScreen(state, onBack = { screen = Screen.Library }) { screen = Screen.Pair }
             }
         }
     }
@@ -131,7 +277,8 @@ fun NooksteadApp(incoming: String? = null) {
 private fun PairScreen(
     state: NooksteadAppState,
     initial: PairQrPayload?,
-    onPaired: () -> Unit
+    onPaired: () -> Unit,
+    onOpenBrowser: () -> Unit = {}
 ) {
     val scope = rememberCoroutineScope()
     var host by remember(initial) { mutableStateOf(initial?.hostInput ?: state.lastHost) }
@@ -270,6 +417,10 @@ private fun PairScreen(
         }
         Spacer(Modifier.height(16.dp))
         Text("Connecting as ${state.deviceName}", style = MaterialTheme.typography.bodySmall)
+        Spacer(Modifier.height(12.dp))
+        TextButton(onClick = onOpenBrowser, enabled = !busy) {
+            Text("Use the browser without pairing")
+        }
     }
 }
 
@@ -277,7 +428,7 @@ private fun PairScreen(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun LibraryScreen(state: NooksteadAppState, onSettings: () -> Unit) {
+private fun LibraryScreen(state: NooksteadAppState, pendingPlayId: String? = null, onPlayedIncoming: () -> Unit = {}, onSettings: () -> Unit, onOpenBrowser: () -> Unit = {}) {
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -288,10 +439,23 @@ private fun LibraryScreen(state: NooksteadAppState, onSettings: () -> Unit) {
     // updates from a sync show up in the player without reopening it.
     val playing = playingId?.let { id -> state.library.channels.firstOrNull { it.id == id } }
     var playerExpanded by remember { mutableStateOf(true) }
+    var pasteLink by remember { mutableStateOf("") }
+
+    LaunchedEffect(pendingPlayId) {
+        val id = pendingPlayId ?: return@LaunchedEffect
+        // Stop any currently playing player BEFORE loading new one to prevent UI freeze
+        // This ensures the old player is fully released before the new one is created
+        playingId = id
+        playerExpanded = true
+        onPlayedIncoming()
+    }
     var liveOnly by remember { mutableStateOf(true) }
     var checking by remember { mutableStateOf(false) }
     var checkProgress by remember { mutableStateOf("") }
     var confirmDeleteStates by remember { mutableStateOf<Set<String>?>(null) }
+    var selectionMode by remember { mutableStateOf(false) }
+    var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var confirmDeleteSelected by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     val allAlive = state.library.channels.filter { it.deletedAt == null }
@@ -360,6 +524,35 @@ private fun LibraryScreen(state: NooksteadAppState, onSettings: () -> Unit) {
         }
     }
 
+    fun toggleSelected(id: String) {
+        selectedIds = if (selectedIds.contains(id)) selectedIds - id else selectedIds + id
+    }
+
+    fun exitSelectionMode() {
+        selectionMode = false
+        selectedIds = emptySet()
+        confirmDeleteSelected = false
+    }
+
+    fun deleteSelected() {
+        val ids = selectedIds.toList()
+        if (ids.isEmpty()) return
+        scope.launch {
+            try {
+                val playingWasDeleted = playingId != null && ids.contains(playingId)
+                state.deleteChannels(ids)
+                if (playingWasDeleted) {
+                    playingId = null
+                    playerExpanded = true
+                }
+                message = "${ids.size} channel(s) deleted"
+                exitSelectionMode()
+            } catch (e: Throwable) {
+                error = e.message ?: "Delete failed"
+            }
+        }
+    }
+
     // Background upkeep: check anything never checked or older than 15
     // minutes (capped so a huge library cannot stall the app), repeat while
     // the screen is open, and apply the 7-day expiry rule on entry.
@@ -400,26 +593,53 @@ private fun LibraryScreen(state: NooksteadAppState, onSettings: () -> Unit) {
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Button(onClick = { scope.launch { sync() } }, enabled = !busy) {
-                Text(if (busy) "Syncing…" else "Sync now")
-            }
-            Button(onClick = { checkLive(allAlive) }, enabled = !checking && allAlive.isNotEmpty()) {
-                Text(if (checking) "Checking $checkProgress…" else "Check live")
-            }
-            Button(onClick = { liveOnly = !liveOnly }) {
-                Text(if (liveOnly) "Live only: ON" else "Live only: OFF")
-            }
-            if (expiredCount > 0) {
-                Button(onClick = { confirmDeleteStates = ChannelExpiry.DELETABLE_EXPIRED }) {
-                    Text("Delete expired ($expiredCount)")
+            if (selectionMode) {
+                Button(onClick = { selectedIds = channels.map { it.id }.toSet() }) {
+                    Text("Select all")
                 }
-            }
-            if (restrictedCount > 0) {
-                Button(onClick = { confirmDeleteStates = ChannelExpiry.DELETABLE_RESTRICTED }) {
-                    Text("Delete restricted ($restrictedCount)")
+                Button(onClick = { selectedIds = emptySet() }) {
+                    Text("Select none")
                 }
+                Button(
+                    onClick = { if (selectedIds.isNotEmpty()) confirmDeleteSelected = true },
+                    enabled = selectedIds.isNotEmpty()
+                ) {
+                    Text("Delete (${selectedIds.size})")
+                }
+                Button(onClick = { exitSelectionMode() }) {
+                    Text("Cancel")
+                }
+            } else {
+                Button(onClick = onOpenBrowser) {
+                    Text("Browser")
+                }
+                Button(onClick = { scope.launch { sync() } }, enabled = !busy) {
+                    Text(if (busy) "Syncing…" else "Sync now")
+                }
+                Button(onClick = { checkLive(allAlive) }, enabled = !checking && allAlive.isNotEmpty()) {
+                    Text(if (checking) "Checking $checkProgress…" else "Check live")
+                }
+                Button(onClick = { liveOnly = !liveOnly }) {
+                    Text(if (liveOnly) "Live only: ON" else "Live only: OFF")
+                }
+                if (expiredCount > 0) {
+                    Button(onClick = { confirmDeleteStates = ChannelExpiry.DELETABLE_EXPIRED }) {
+                        Text("Delete expired ($expiredCount)")
+                    }
+                }
+                if (restrictedCount > 0) {
+                    Button(onClick = { confirmDeleteStates = ChannelExpiry.DELETABLE_RESTRICTED }) {
+                        Text("Delete restricted ($restrictedCount)")
+                    }
+                }
+                Button(onClick = {
+                    selectionMode = true
+                    selectedIds = emptySet()
+                }) {
+                    Text("Select")
+                }
+                Button(onClick = onSettings) { Text("Settings") }
             }
-            Button(onClick = onSettings) { Text("Settings") }
         }
         Spacer(Modifier.height(4.dp))
         Text(
@@ -447,15 +667,51 @@ private fun LibraryScreen(state: NooksteadAppState, onSettings: () -> Unit) {
             )
         }
         Spacer(Modifier.height(12.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedTextField(
+                value = pasteLink,
+                onValueChange = { pasteLink = it },
+                label = { Text("Paste stream link") },
+                placeholder = { Text("https://...m3u8") },
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(8.dp))
+            Button(
+                onClick = {
+                    val text = pasteLink
+                    scope.launch {
+                        try {
+                            val channel = state.upsertSharedUrl(text)
+                            pasteLink = ""
+                            playingId = channel.id
+                            playerExpanded = true
+                            message = "Playing link"
+                        } catch (e: Throwable) {
+                            error = e.message ?: "Could not play that link"
+                        }
+                    }
+                },
+                enabled = pasteLink.isNotBlank()
+            ) { Text("Play") }
+        }
+        Spacer(Modifier.height(12.dp))
         if (channels.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(
-                    if (liveOnly && allAlive.isNotEmpty()) {
-                        "No live channels. Run Check live or turn Live only off."
-                    } else {
-                        "No channels yet. Pair with the desktop to pull its library."
-                    }
-                )
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        if (liveOnly && allAlive.isNotEmpty()) {
+                            "No live channels. Run Check live or turn Live only off."
+                        } else {
+                            "No channels yet. Open the Browser to find a stream, or pair with the desktop to pull its library."
+                        }
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Button(onClick = onOpenBrowser) { Text("Open Browser") }
+                }
             }
         } else {
             LazyColumn(
@@ -466,8 +722,12 @@ private fun LibraryScreen(state: NooksteadAppState, onSettings: () -> Unit) {
                 items(channels, key = { it.id }) { channel ->
                     ChannelRow(
                         channel = channel,
+                        selectionMode = selectionMode,
+                        selected = selectedIds.contains(channel.id),
+                        active = playingId == channel.id,
                         onPlay = { playingId = channel.id },
-                        onDetails = { selectedId = channel.id }
+                        onDetails = { selectedId = channel.id },
+                        onToggleSelect = { toggleSelected(channel.id) }
                     )
                 }
             }
@@ -519,6 +779,34 @@ private fun LibraryScreen(state: NooksteadAppState, onSettings: () -> Unit) {
         }
     }
 
+    if (confirmDeleteSelected) {
+        val count = selectedIds.size
+        Dialog(onDismissRequest = { confirmDeleteSelected = false }) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surface
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(24.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        "Delete selected channels?",
+                        style = MaterialTheme.typography.headlineSmall
+                    )
+                    Text(
+                        "$count channel(s) will be removed. After the next sync this stays deleted on every device.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Button(onClick = { deleteSelected() }) { Text("Delete") }
+                        Button(onClick = { confirmDeleteSelected = false }) { Text("Cancel") }
+                    }
+                }
+            }
+        }
+    }
+
     confirmDeleteStates?.let { states ->
         val restricted = states == ChannelExpiry.DELETABLE_RESTRICTED
         val count = if (restricted) restrictedCount else expiredCount
@@ -556,21 +844,39 @@ private fun LibraryScreen(state: NooksteadAppState, onSettings: () -> Unit) {
 }
 
 @Composable
-private fun ChannelRow(channel: Channel, onPlay: (Channel) -> Unit, onDetails: (Channel) -> Unit) {
+private fun ChannelRow(
+    channel: Channel,
+    selectionMode: Boolean,
+    selected: Boolean,
+    active: Boolean,
+    onPlay: (Channel) -> Unit,
+    onDetails: (Channel) -> Unit,
+    onToggleSelect: (Channel) -> Unit
+) {
     Surface(
         modifier = Modifier
             .fillMaxWidth()
             .combinedClickable(
-                onClick = { onPlay(channel) },
-                onLongClick = { onDetails(channel) }
+                onClick = { if (selectionMode) onToggleSelect(channel) else onPlay(channel) },
+                onLongClick = { if (selectionMode) onToggleSelect(channel) else onDetails(channel) }
             ),
         shape = RoundedCornerShape(10.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant
+        color = when {
+            selected || active -> MaterialTheme.colorScheme.primaryContainer
+            else -> MaterialTheme.colorScheme.surfaceVariant
+        }
     ) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            if (selectionMode) {
+                Checkbox(
+                    checked = selected,
+                    onCheckedChange = { onToggleSelect(channel) }
+                )
+                Spacer(Modifier.width(8.dp))
+            }
             Column(Modifier.weight(1f)) {
                 Text(displayTitle(channel), style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(2.dp))

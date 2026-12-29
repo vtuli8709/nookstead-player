@@ -45,7 +45,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicInteger
 
-const val APP_VERSION = "0.1.0"
+const val APP_VERSION = "0.2.3"
 
 /** App state shared by the phone composables. */
 class NooksteadAppState(context: Context) {
@@ -190,6 +190,18 @@ class NooksteadAppState(context: Context) {
 
     suspend fun deleteChannel(identity: String) {
         updateLibrary { MergeEngine.remove(it, identity) }
+    }
+
+    suspend fun deleteChannels(identities: Collection<String>) {
+        if (identities.isEmpty()) return
+        val ids = identities.toSet()
+        updateLibrary { lib ->
+            var next = lib
+            for (id in ids) {
+                next = MergeEngine.remove(next, id)
+            }
+            next
+        }
     }
 
     /**
@@ -358,6 +370,95 @@ class NooksteadAppState(context: Context) {
      * Adds streams the browser extension captured (bridge thread), so the
      * update is posted to the main thread. Returns how many were accepted.
      */
+    suspend fun upsertSharedUrl(text: String): Channel {
+        val url = extractSharedUrl(text)
+        require(url.isNotBlank()) { "No stream link found" }
+        return upsertSharedChannel(url = url, title = url.substringAfterLast('/').substringBefore('?').ifBlank { "Shared stream" }, referer = "", origin = "", type = "")
+    }
+
+    suspend fun upsertSharedChannel(url: String, title: String, referer: String, origin: String, type: String): Channel {
+        val cleanUrl = url.trim()
+        require(cleanUrl.startsWith("http://") || cleanUrl.startsWith("https://")) { "No stream link found" }
+        val now = Schema.nowIso()
+        val channel = Channel(
+            id = Schema.newId(),
+            url = cleanUrl,
+            title = title.ifBlank { cleanUrl.substringAfterLast('/').substringBefore('?').ifBlank { "Shared stream" } },
+            type = type,
+            referer = referer,
+            origin = origin,
+            source = "shared",
+            savedAt = now,
+            updatedAt = now
+        )
+        var saved = channel
+        updateLibrary { lib ->
+            val next = MergeEngine.upsert(lib, channel)
+            val idx = MergeEngine.findIndex(next.channels, channel.url)
+            if (idx >= 0) saved = next.channels[idx]
+            next
+        }
+        return saved
+    }
+
+    /**
+     * Saves a stream found in the in-app browser. Page URL is kept as the
+     * Referer and its origin as the Origin header, same as the desktop
+     * capture pipeline, so playback works on hosts that require them.
+     */
+    suspend fun upsertBrowserStream(
+        url: String,
+        title: String,
+        type: String,
+        pageUrl: String,
+        source: String = "browser"
+    ): Channel {
+        val cleanUrl = url.trim()
+        require(cleanUrl.startsWith("http://") || cleanUrl.startsWith("https://")) { "No stream link found" }
+        val page = pageUrl.trim().substringBefore('#')
+        val cleanType = type.trim().uppercase()
+        val cleanTitle = title.trim().take(160).ifEmpty {
+            com.vtuli8709.nookstead.mobile.browser.StreamDetector.defaultTitleFor(cleanUrl, cleanType)
+        }
+        val now = Schema.nowIso()
+        val channel = Channel(
+            id = Schema.newId(),
+            url = cleanUrl,
+            title = cleanTitle,
+            channelName = cleanTitle,
+            pageTitle = cleanTitle,
+            pageUrl = page,
+            type = cleanType,
+            referer = page,
+            origin = if (page.isNotEmpty()) {
+                com.vtuli8709.nookstead.mobile.browser.StreamDetector.originOf(page)
+            } else {
+                com.vtuli8709.nookstead.mobile.browser.StreamDetector.originOf(cleanUrl)
+            },
+            source = source,
+            savedAt = now,
+            updatedAt = now
+        )
+        var saved = channel
+        updateLibrary { lib ->
+            val next = MergeEngine.upsert(lib, channel)
+            val idx = MergeEngine.findIndex(next.channels, channel.url)
+            if (idx >= 0) saved = next.channels[idx]
+            next
+        }
+        return saved
+    }
+
+    private fun extractSharedUrl(text: String): String {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return ""
+        val direct = trimmed.lineSequence().map { it.trim() }
+            .firstOrNull { it.startsWith("http://") || it.startsWith("https://") }
+        if (direct != null) return direct.split(Regex("\\s+")).first()
+        val match = Regex("https?://[^\\s\"'<>]+").find(trimmed)
+        return match?.value ?: ""
+    }
+
     fun addCapturedStreams(items: List<org.json.JSONObject>): Int {
         val channels = items.mapNotNull { NooksteadJson.channelFromCapture(it) }
         if (channels.isEmpty()) return 0

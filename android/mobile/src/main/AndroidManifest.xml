@@ -37,6 +37,20 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="nookstead" />
             </intent-filter>
+            <!-- Receive a shared stream link (text/plain) from other apps. -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <!-- Open http/https stream links in the player. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="http" />
+                <data android:scheme="https" />
+            </intent-filter>
         </activity>
 
         <!-- Localhost bridge for the Firefox extension; runs while the user browses. -->

@@ -1,0 +1,6 @@
+0.2.3
+- In-app browser with tab switcher, private tabs, bookmarks, history, quick links, and stream detection.
+- Player: lock (orientation/screen-on) toggle and highlighted active channel.
+- Lighter theme and smoother screen transitions.
+- Black background behind the camera cutout in landscape/full-screen.
+- Bug fixes and stability improvements.

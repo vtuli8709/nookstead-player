@@ -48,7 +48,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         applyImmersive()
-        incoming = intent?.data?.toString()
+        incoming = readIncoming(intent)
         setContent {
             NooksteadApp(incoming)
         }
@@ -78,7 +78,17 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        incoming = intent?.data?.toString()
+        incoming = readIncoming(intent)
+    }
+
+    private fun readIncoming(intent: Intent?): String? {
+        if (intent == null) return null
+        val action = intent.action
+        if (Intent.ACTION_SEND == action) {
+            val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
+            if (text.isNotEmpty()) return text
+        }
+        return intent.data?.toString()
     }
 
     override fun onUserLeaveHint() {
