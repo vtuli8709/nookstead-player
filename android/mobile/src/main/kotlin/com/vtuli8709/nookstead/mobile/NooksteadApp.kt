@@ -43,6 +43,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
@@ -74,12 +75,14 @@ import com.vtuli8709.nookstead.core.Schema
 import com.vtuli8709.nookstead.core.expiry.ChannelExpiry
 import com.vtuli8709.nookstead.core.health.StreamHealthChecker
 import com.vtuli8709.nookstead.core.model.Channel
+import com.vtuli8709.nookstead.core.sync.JoinPayload
 import com.vtuli8709.nookstead.core.sync.JoinQr
 import com.vtuli8709.nookstead.core.sync.PairQr
 import com.vtuli8709.nookstead.core.sync.PairQrPayload
 import com.vtuli8709.nookstead.core.sync.SyncException
 import com.vtuli8709.nookstead.mobile.browser.BrowserScreen
 import com.vtuli8709.nookstead.mobile.browser.StreamDetector
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -140,27 +143,26 @@ private fun parsePlayLink(text: String): SharedPlayLink? {
 }
 
 @Composable
-fun NooksteadApp(incoming: String? = null) {
+fun NooksteadApp(incoming: IncomingLink? = null) {
     val context = LocalContext.current
     val state = remember { NooksteadState.get(context) }
+    val scope = rememberCoroutineScope()
     var screen by remember { mutableStateOf(if (state.pairing == null) Screen.Pair else Screen.Library) }
     var prefill by remember { mutableStateOf<PairQrPayload?>(null) }
     var pendingPlayId by remember { mutableStateOf<String?>(null) }
     var browserUrl by remember { mutableStateOf<String?>(null) }
+    var pendingJoin by remember { mutableStateOf<JoinPayload?>(null) }
+    var joinBusy by remember { mutableStateOf(false) }
 
     // A nookstead:// link from a QR scan or browser: join an existing
     // connection, or prefill the pair screen with the desktop's address/code.
     // An http(s) link (shared from another app) is saved and played.
     LaunchedEffect(incoming) {
-        val text = incoming ?: return@LaunchedEffect
+        val text = incoming?.text ?: return@LaunchedEffect
         val join = JoinQr.decode(text)
         if (join != null) {
-            try {
-                state.joinConnection(join)
-            } catch (_: Throwable) {
-                // The pairing is saved anyway; the library screen can retry.
-            }
-            screen = Screen.Library
+            // Never replace an existing pairing silently: ask first.
+            pendingJoin = join
         } else {
             val pair = PairQr.decode(text)
             if (pair != null) {
@@ -269,6 +271,42 @@ fun NooksteadApp(incoming: String? = null) {
             }
         }
     }
+
+    pendingJoin?.let { join ->
+        AlertDialog(
+            onDismissRequest = { if (!joinBusy) pendingJoin = null },
+            title = { Text("Join this connection?") },
+            text = {
+                Text(
+                    "Connect to \"${join.desktopName.ifBlank { join.baseUrl }}\" and sync its library? " +
+                        "This replaces the current desktop pairing on this device. " +
+                        "Channels already saved on this device are kept and merged."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !joinBusy,
+                    onClick = {
+                        joinBusy = true
+                        scope.launch {
+                            try {
+                                state.joinConnection(join)
+                            } catch (_: Throwable) {
+                                // The pairing is saved anyway; the library screen can retry.
+                            } finally {
+                                joinBusy = false
+                                pendingJoin = null
+                            }
+                            screen = Screen.Library
+                        }
+                    }
+                ) { Text(if (joinBusy) "Joining…" else "Join") }
+            },
+            dismissButton = {
+                TextButton(enabled = !joinBusy, onClick = { pendingJoin = null }) { Text("Cancel") }
+            }
+        )
+    }
 }
 
 /* ---------- Pair screen ---------- */
@@ -285,24 +323,15 @@ private fun PairScreen(
     var code by remember(initial) { mutableStateOf(initial?.code ?: "") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var pendingJoin by remember { mutableStateOf<JoinPayload?>(null) }
 
     val scanLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
         val contents = result.contents
         if (contents != null) {
             val join = JoinQr.decode(contents)
             if (join != null) {
-                busy = true
-                error = null
-                scope.launch {
-                    try {
-                        state.joinConnection(join)
-                        onPaired()
-                    } catch (e: Throwable) {
-                        error = e.message ?: "Could not use that code"
-                    } finally {
-                        busy = false
-                    }
-                }
+                // Ask before replacing the pairing; the code carries a bearer token.
+                pendingJoin = join
             } else {
                 val payload = PairQr.decode(contents)
                 if (payload == null) {
@@ -422,6 +451,43 @@ private fun PairScreen(
             Text("Use the browser without pairing")
         }
     }
+
+    pendingJoin?.let { join ->
+        AlertDialog(
+            onDismissRequest = { if (!busy) pendingJoin = null },
+            title = { Text("Join this connection?") },
+            text = {
+                Text(
+                    "Connect to \"${join.desktopName.ifBlank { join.baseUrl }}\" and sync its library? " +
+                        "This replaces the current desktop pairing on this device. " +
+                        "Channels already saved on this device are kept and merged."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !busy,
+                    onClick = {
+                        busy = true
+                        error = null
+                        scope.launch {
+                            try {
+                                state.joinConnection(join)
+                                pendingJoin = null
+                                onPaired()
+                            } catch (e: Throwable) {
+                                error = e.message ?: "Could not use that code"
+                            } finally {
+                                busy = false
+                            }
+                        }
+                    }
+                ) { Text(if (busy) "Joining…" else "Join") }
+            },
+            dismissButton = {
+                TextButton(enabled = !busy, onClick = { pendingJoin = null }) { Text("Cancel") }
+            }
+        )
+    }
 }
 
 /* ---------- Library screen ---------- */
@@ -460,7 +526,14 @@ private fun LibraryScreen(state: NooksteadAppState, pendingPlayId: String? = nul
 
     val allAlive = state.library.channels.filter { it.deletedAt == null }
     val channels = if (liveOnly) {
-        allAlive.filter { it.health?.state == StreamHealthChecker.STATE_LIVE }
+        // "Live only" hides channels known to be dead, but never hides
+        // channels that simply have not been checked yet (e.g. just saved).
+        allAlive.filter { channel ->
+            val health = channel.health
+            health == null || health.checkedAt.isBlank() ||
+                health.state == StreamHealthChecker.STATE_LIVE ||
+                health.state == "unknown"
+        }
     } else {
         allAlive
     }
@@ -554,18 +627,39 @@ private fun LibraryScreen(state: NooksteadAppState, pendingPlayId: String? = nul
     }
 
     // Background upkeep: check anything never checked or older than 15
-    // minutes (capped so a huge library cannot stall the app), repeat while
-    // the screen is open, and apply the 7-day expiry rule on entry.
-    LaunchedEffect(Unit) {
-        state.pruneExpired()
+    // minutes, repeat while the library is visible and nothing is playing.
+    // Heavy background checks during playback caused jank/freezes, so they
+    // are paused while a player is open. Channels are only hidden when dead;
+    // they are never auto-deleted (that stays an explicit user action).
+    LaunchedEffect(playingId) {
+        if (playingId != null) return@LaunchedEffect
+        delay(3_000)
         while (true) {
-            val current = state.library.channels.filter { it.deletedAt == null }
-            val stale = current.filter {
-                val checked = it.health?.checkedAt
-                checked.isNullOrEmpty() ||
-                    (Schema.parseMillis(checked) ?: 0L) < System.currentTimeMillis() - 15 * 60_000L
-            }.take(80)
-            if (stale.isNotEmpty() && !checking) checkLive(stale)
+            if (!checking) {
+                val current = state.library.channels.filter { it.deletedAt == null }
+                val stale = current.filter {
+                    val checked = it.health?.checkedAt
+                    checked.isNullOrEmpty() ||
+                        (Schema.parseMillis(checked) ?: 0L) < System.currentTimeMillis() - 15 * 60_000L
+                }.take(40)
+                if (stale.isNotEmpty()) {
+                    checking = true
+                    checkProgress = "0/${stale.size}"
+                    try {
+                        val live = state.refreshHealth(stale) { done, total ->
+                            checkProgress = "$done/$total"
+                        }
+                        message = "Live check: $live of ${stale.size} reachable"
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        error = e.message ?: "Live check failed"
+                    } finally {
+                        checking = false
+                        checkProgress = ""
+                    }
+                }
+            }
             delay(15 * 60_000L)
         }
     }

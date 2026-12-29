@@ -8,12 +8,22 @@
   function abs(u) {
     try { return new URL(u, location.href).href; } catch (e) { return String(u || ''); }
   }
+  var reported = {};
+  var reportedCount = 0;
   function report(url, ct, source) {
     try {
       if (!url) return;
       var u = abs(url);
       if (!/^https?:/i.test(u)) return;
-      B.onStream(u, ct == null ? '' : String(ct), source || '');
+      var c = ct == null ? '' : String(ct);
+      // Media players re-request the same manifest/fragment URL constantly;
+      // report each URL+content-type once per page so the JS bridge is not
+      // hammered with duplicates (CaptureSession still dedupes as a safety net).
+      var sig = u + '\u0000' + c;
+      if (reported[sig]) return;
+      if (++reportedCount > 600) { reported = {}; reportedCount = 1; }
+      reported[sig] = 1;
+      B.onStream(u, c, source || '');
     } catch (e) {}
   }
 
@@ -161,5 +171,8 @@
     } catch (e) {}
   }
   window.__nooksteadScan = scanPerf;
-  try { setInterval(scanPerf, 2000); } catch (e) {}
+  // One delayed re-scan catches manifests loaded right after page finish.
+  // No continuous polling: the old 2s interval burned CPU/battery on every
+  // page and re-reported the same resources through the bridge forever.
+  try { setTimeout(scanPerf, 1500); } catch (e) {}
 })();

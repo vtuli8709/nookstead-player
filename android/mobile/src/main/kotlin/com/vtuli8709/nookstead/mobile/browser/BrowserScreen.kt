@@ -29,6 +29,7 @@ import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -115,18 +116,31 @@ private class BrowserHolder {
     @Volatile var pageUrl: String = ""
     @Volatile var pageTitle: String = ""
     val session = CaptureSession()
+    /** URLs already posted to the main thread from shouldInterceptRequest. */
+    val reported = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    fun resetCapture() {
+        session.clear()
+        reported.clear()
+    }
 }
 
 /**
- * One browser tab: its own WebView, capture session and observable UI state.
- * Private tabs never write history, the last-page pref or the saved-tab list.
+ * One browser tab: its WebView (created lazily), capture session and observable
+ * UI state. Private tabs never write history, the last-page pref or the
+ * saved-tab list, and run with cookies disabled.
  */
 private class BrowserTab(
     val id: Long,
     val private: Boolean,
-    val holder: BrowserHolder,
-    val webView: WebView
+    val holder: BrowserHolder
 ) {
+    /** Null until this tab is first shown; restored/background tabs stay cheap. */
+    var webView: WebView? = null
+    /** URL to load on first display (restored snapshot or background-opened link). */
+    var pendingUrl: String? = null
+    /** Bumped after a renderer crash so Compose remounts the WebView. */
+    var webViewGeneration by mutableStateOf(0)
     var currentUrl by mutableStateOf("")
     var title by mutableStateOf("")
     var atHome by mutableStateOf(true)
@@ -222,8 +236,8 @@ fun BrowserScreen(
     var findTotal by remember { mutableStateOf(0) }
     var findActive by remember { mutableStateOf(0) }
     var linkDialog by remember { mutableStateOf<String?>(null) }
-    var tabOverviewOpen by remember { mutableStateOf(false) }
     val findFocus = remember { FocusRequester() }
+    val tabStripScroll = rememberScrollState()
 
     // Tabs live in a snapshot list; the active tab's state drives the toolbar.
     val tabs = remember { mutableStateListOf<BrowserTab>() }
@@ -245,7 +259,12 @@ fun BrowserScreen(
         main.post { tab.blocked = tab.blocked + 1 }
     }
 
+    val savingUrls = remember { mutableStateListOf<String>() }
+
     fun saveCandidate(c: CaptureSession.Candidate, thenPlay: Boolean) {
+        val key = c.url
+        if (key in savingUrls) return
+        savingUrls.add(key)
         scope.launch {
             try {
                 val channel = state.upsertBrowserStream(
@@ -259,8 +278,17 @@ fun BrowserScreen(
                 if (thenPlay) playChannel.value(channel.id)
             } catch (e: Throwable) {
                 message = e.message ?: "Could not save the stream"
+            } finally {
+                savingUrls.remove(key)
             }
         }
+    }
+
+    /** Bounds the per-page dedup set so a very long page cannot grow it forever. */
+    fun isDuplicateReport(tab: BrowserTab, key: String): Boolean {
+        val set = tab.holder.reported
+        if (set.size > 1_500) set.clear()
+        return !set.add(key)
     }
 
     fun handleStreamFound(tab: BrowserTab, url: String, contentType: String, source: String) {
@@ -323,17 +351,24 @@ fun BrowserScreen(
     }
 
     fun injectHooks(tab: BrowserTab) {
+        val wv = tab.webView ?: return
         try {
-            if (hookJs.isNotEmpty()) tab.webView.evaluateJavascript(hookJs, null)
-            if (scanJs.isNotEmpty()) tab.webView.evaluateJavascript(scanJs, null)
+            if (hookJs.isNotEmpty()) wv.evaluateJavascript(hookJs, null)
+            if (scanJs.isNotEmpty()) wv.evaluateJavascript(scanJs, null)
         } catch (_: Throwable) {
         }
     }
 
     fun updateNav(tab: BrowserTab) {
+        val wv = tab.webView
+        if (wv == null) {
+            tab.canGoBack = false
+            tab.canGoForward = false
+            return
+        }
         try {
-            tab.canGoBack = tab.webView.canGoBack()
-            tab.canGoForward = tab.webView.canGoForward()
+            tab.canGoBack = wv.canGoBack()
+            tab.canGoForward = wv.canGoForward()
         } catch (_: Throwable) {
         }
     }
@@ -466,11 +501,14 @@ fun BrowserScreen(
         BrowserStore.saveTabs(context, snapshots, activeNormalIndex.coerceIn(0, normal.size - 1))
     }
 
-    fun createTab(private: Boolean): BrowserTab {
-        val id = nextTabId[0]++
-        val holder = BrowserHolder()
+    fun createTab(private: Boolean): BrowserTab =
+        BrowserTab(id = nextTabId[0]++, private = private, holder = BrowserHolder())
+
+    /** Creates this tab's WebView on first use; restored/background tabs stay lazy. */
+    fun ensureWebView(tab: BrowserTab): WebView {
+        tab.webView?.let { return it }
         val wv = WebView(context)
-        val tab = BrowserTab(id = id, private = private, holder = holder, webView = wv)
+        tab.webView = wv
         wv.apply {
             settings.apply {
                 javaScriptEnabled = true
@@ -533,20 +571,43 @@ fun BrowserScreen(
             }
             try {
                 val cookieManager = CookieManager.getInstance()
-                cookieManager.setAcceptCookie(true)
-                cookieManager.setAcceptThirdPartyCookies(this, !private)
+                // Global cookie sending is switched per active tab in
+                // setCookieMode(): private tabs browse without cookies, normal
+                // tabs keep theirs. Never enable it unconditionally here.
+                cookieManager.setAcceptThirdPartyCookies(this, !tab.private)
             } catch (_: Throwable) {
             }
             webViewClient = object : WebViewClient() {
+                override fun onRenderProcessGone(view: WebView?, detail: android.webkit.RenderProcessGoneDetail?): Boolean {
+                    // A heavy page can kill the renderer (OOM). Returning true
+                    // says "handled": without this the whole app crashes too.
+                    // Drop the dead WebView and let the user reload in place.
+                    val url = tab.currentUrl.ifBlank { tab.holder.pageUrl }
+                    tab.webView = null
+                    try {
+                        (view?.parent as? ViewGroup)?.removeView(view)
+                        view?.destroy()
+                    } catch (_: Throwable) {
+                    }
+                    tab.holder.resetCapture()
+                    tab.candidates = emptyList()
+                    tab.loading = false
+                    tab.pendingUrl = url.takeIf { it.isNotBlank() }
+                    tab.error = "The page stopped responding. Tap Retry to reload."
+                    tab.webViewGeneration = tab.webViewGeneration + 1
+                    return true
+                }
+
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     if (url == null) return
+                    tab.pendingUrl = null
                     updateNav(tab)
                     if (url.startsWith("about:")) return
                     tab.atHome = false
                     val base = StreamDetector.stripFragment(url)
                     val newDocument = base != StreamDetector.stripFragment(tab.holder.pageUrl)
                     if (newDocument) {
-                        tab.holder.session.clear()
+                        tab.holder.resetCapture()
                         tab.holder.pageTitle = ""
                         tab.title = ""
                         tab.candidates = emptyList()
@@ -664,11 +725,14 @@ fun BrowserScreen(
                         return blockedResponse()
                     }
                     val stype = StreamDetector.classify(url, "")
-                    if (StreamDetector.isPlayable(stype)) {
-                        main.post { handleStreamFound(tab, url, "", "network") }
-                    } else if (rtype == AdBlocker.T_MEDIA) {
+                    val source = when {
+                        StreamDetector.isPlayable(stype) -> "network"
                         // <video>/<audio> requests may use extensionless or tokenized URLs.
-                        main.post { handleStreamFound(tab, url, "", "network-media") }
+                        rtype == AdBlocker.T_MEDIA -> "network-media"
+                        else -> null
+                    }
+                    if (source != null && !isDuplicateReport(tab, source + " " + url)) {
+                        main.post { handleStreamFound(tab, url, "", source) }
                     }
                     return null
                 }
@@ -730,15 +794,60 @@ fun BrowserScreen(
                 }
             }
         }
-        return tab
+        return wv
     }
 
     fun destroyTab(tab: BrowserTab) {
+        val wv = tab.webView
+        tab.webView = null
+        if (wv == null) return
         try {
-            tab.webView.stopLoading()
-            tab.webView.removeJavascriptInterface("Nookstead")
-            (tab.webView.parent as? ViewGroup)?.removeView(tab.webView)
-            tab.webView.destroy()
+            wv.stopLoading()
+            wv.removeJavascriptInterface("Nookstead")
+            (wv.parent as? ViewGroup)?.removeView(wv)
+            wv.destroy()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** Loads a deferred URL (restored snapshot or background-opened tab) on first display. */
+    fun ensureLoaded(tab: BrowserTab) {
+        val pending = tab.pendingUrl ?: return
+        tab.pendingUrl = null
+        if (pending.isBlank()) return
+        tab.holder.pageUrl = pending
+        tab.loading = true
+        tab.progress = 0
+        try {
+            ensureWebView(tab).loadUrl(pending)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** Reloads the current page, recreating the WebView if its renderer died. */
+    fun reloadTab(tab: BrowserTab) {
+        val target = tab.pendingUrl ?: tab.currentUrl.ifBlank { tab.holder.pageUrl }
+        tab.error = null
+        if (target.isBlank()) return
+        tab.loading = true
+        tab.progress = 0
+        try {
+            ensureWebView(tab).loadUrl(target)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * Private tabs run with cookies rejected globally *while they are the
+     * active tab*. Background tabs are paused and do not load, so this keeps
+     * private browsing cookie-free without ever wiping the normal cookie jar
+     * when a private tab closes.
+     */
+    fun setCookieMode(privateActive: Boolean) {
+        try {
+            val cm = CookieManager.getInstance()
+            cm.setAcceptCookie(!privateActive)
+            cm.flush()
         } catch (_: Throwable) {
         }
     }
@@ -756,6 +865,22 @@ fun BrowserScreen(
             urlChanged.value(u)
             if (u.isNotBlank()) BrowserStore.setLastUrl(context, u)
         }
+        // Pause every inactive tab so its timers/animation do not burn CPU,
+        // then lazily load and resume the one coming to the front.
+        tabs.forEach { other ->
+            if (other.id != next.id) {
+                try {
+                    other.webView?.onPause()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        setCookieMode(next.private)
+        ensureLoaded(next)
+        try {
+            next.webView?.onResume()
+        } catch (_: Throwable) {
+        }
         updateActiveNormalIndex()
         persistTabs()
     }
@@ -766,7 +891,7 @@ fun BrowserScreen(
         activate(next)
     }
 
-    fun addTab(private: Boolean, url: String? = null) {
+    fun addTab(private: Boolean, url: String? = null, activateNew: Boolean = true) {
         if (tabs.size >= MAX_TABS) {
             message = "Tab limit reached ($MAX_TABS tabs)"
             return
@@ -783,25 +908,19 @@ fun BrowserScreen(
         if (target != null) {
             created.atHome = false
             created.currentUrl = target
-            created.loading = true
-            try {
-                created.webView.loadUrl(target)
-            } catch (_: Throwable) {
-            }
+            created.title = StreamDetector.hostOf(target)
+            // Defer the load until the tab is shown: a background tab should
+            // not fetch or spin up a page the user has not opened yet.
+            created.pendingUrl = target
         }
         tabs.add(created)
-        activate(created)
-    }
-
-    fun clearPrivateSession() {
-        try {
-            val cm = CookieManager.getInstance()
-            cm.removeAllCookies(null)
-            cm.flush()
-            WebStorage.getInstance().deleteAllData()
-        } catch (_: Throwable) {
+        if (activateNew) {
+            activate(created)
+        } else {
+            updateActiveNormalIndex()
+            persistTabs()
+            message = "Opened in background tab"
         }
-        message = "Private session ended — cookies cleared"
     }
 
     fun closeTab(id: Long) {
@@ -820,6 +939,7 @@ fun BrowserScreen(
             val fresh = createTab(false)
             tabs.add(fresh)
             activeTabId = fresh.id
+            setCookieMode(false)
             addressFocused = false
             address = TextFieldValue("")
             urlChanged.value("")
@@ -832,12 +952,15 @@ fun BrowserScreen(
             updateActiveNormalIndex()
             persistTabs()
         }
-        if (closedLastPrivate) clearPrivateSession()
+        // Closing private tabs must never wipe the normal cookie jar: private
+        // tabs never wrote cookies (cookies are rejected while they are in
+        // front), and shared site storage is only cleared by the explicit
+        // "Clear browsing data" action.
+        if (closedLastPrivate) message = "Private tab closed"
     }
 
     fun closeAllTabs() {
         val old = tabs.toList()
-        val hadPrivate = old.any { it.private }
         closeFind()
         focusManager.clearFocus()
         tabs.clear()
@@ -845,23 +968,18 @@ fun BrowserScreen(
         val fresh = createTab(false)
         tabs.add(fresh)
         activeTabId = fresh.id
+        setCookieMode(false)
         activeNormalIndex = 0
         addressFocused = false
         address = TextFieldValue("")
         urlChanged.value("")
         BrowserStore.setLastUrl(context, "")
-        tabOverviewOpen = false
         persistTabs()
-        if (hadPrivate) {
-            clearPrivateSession()
-        } else {
-            message = "All tabs closed"
-        }
+        message = "All tabs closed"
     }
 
     fun goHome() {
         val tab = currentTab() ?: return
-        tabOverviewOpen = false
         closeFind()
         focusManager.clearFocus()
         tab.error = null
@@ -871,9 +989,10 @@ fun BrowserScreen(
         tab.currentUrl = ""
         tab.title = ""
         tab.candidates = emptyList()
-        tab.holder.session.clear()
+        tab.holder.resetCapture()
         tab.holder.pageUrl = ""
         tab.holder.pageTitle = ""
+        tab.pendingUrl = null
         tab.loading = false
         tab.progress = 0
         address = TextFieldValue("")
@@ -882,8 +1001,8 @@ fun BrowserScreen(
         if (!tab.private) BrowserStore.setLastUrl(context, "")
         if (!wasHome) {
             try {
-                tab.webView.stopLoading()
-                tab.webView.loadUrl("about:blank")
+                tab.webView?.stopLoading()
+                tab.webView?.loadUrl("about:blank")
             } catch (_: Throwable) {
             }
         }
@@ -900,16 +1019,17 @@ fun BrowserScreen(
         }
         try {
             tabs.forEach { t ->
-                t.webView.clearCache(true)
-                t.webView.clearHistory()
-                t.webView.clearFormData()
+                t.webView?.let { wv ->
+                    wv.clearCache(true)
+                    wv.clearHistory()
+                    wv.clearFormData()
+                }
             }
         } catch (_: Throwable) {
         }
         BrowserStore.clearHistory(context)
         BrowserStore.clearTabs(context)
         recent = emptyList()
-        tabOverviewOpen = false
         closeFind()
         focusManager.clearFocus()
         val old = tabs.toList()
@@ -918,6 +1038,7 @@ fun BrowserScreen(
         val fresh = createTab(false)
         tabs.add(fresh)
         activeTabId = fresh.id
+        setCookieMode(false)
         activeNormalIndex = 0
         addressFocused = false
         address = TextFieldValue("")
@@ -948,7 +1069,8 @@ fun BrowserScreen(
         BrowserStore.setDesktopMode(context, desktopMode)
         tabs.forEach { t ->
             try {
-                val s = t.webView.settings
+                val wv = t.webView ?: return@forEach
+                val s = wv.settings
                 s.userAgentString = if (desktopMode) DESKTOP_UA else null
                 s.useWideViewPort = true
                 s.loadWithOverviewMode = true
@@ -958,10 +1080,7 @@ fun BrowserScreen(
         message = if (desktopMode) "Desktop site on" else "Desktop site off"
         val tab = currentTab()
         if (tab != null && !tab.atHome) {
-            try {
-                tab.webView.reload()
-            } catch (_: Throwable) {
-            }
+            reloadTab(tab)
         }
     }
 
@@ -986,7 +1105,6 @@ fun BrowserScreen(
     fun openUrl(url: String) {
         val tab = currentTab() ?: return
         val target = browserTarget(url, searchEngine) ?: return
-        tabOverviewOpen = false
         tab.error = null
         message = null
         focusManager.clearFocus()
@@ -995,9 +1113,13 @@ fun BrowserScreen(
             playDirect(target, type)
         } else {
             tab.atHome = false
+            tab.pendingUrl = null
             address = TextFieldValue(target, TextRange(target.length))
             addressFocused = false
-            tab.webView.loadUrl(target)
+            try {
+                ensureWebView(tab).loadUrl(target)
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -1010,7 +1132,6 @@ fun BrowserScreen(
             return
         }
         val tab = currentTab() ?: return
-        tabOverviewOpen = false
         tab.error = null
         message = null
         focusManager.clearFocus()
@@ -1019,14 +1140,19 @@ fun BrowserScreen(
             playDirect(target, type)
         } else {
             tab.atHome = false
+            tab.pendingUrl = null
             address = TextFieldValue(target, TextRange(target.length))
             addressFocused = false
-            tab.webView.loadUrl(target)
+            try {
+                ensureWebView(tab).loadUrl(target)
+            } catch (_: Throwable) {
+            }
         }
     }
 
     // First composition: restore saved tabs (or a last page / shared URL) and
-    // handle direct stream URLs passed in from shares.
+    // handle direct stream URLs passed in from shares. Restored tabs are only
+    // snapshots; their WebViews load lazily when the tab is first shown.
     LaunchedEffect(Unit) {
         val saved = BrowserStore.tabs(context)
         val savedActive = BrowserStore.activeTabIndex(context)
@@ -1039,18 +1165,14 @@ fun BrowserScreen(
         }
         saved.take(MAX_TABS).forEach { snap ->
             val t = createTab(false)
-            tabs.add(t)
             if (snap.url.isNotBlank()) {
                 t.atHome = false
                 t.currentUrl = snap.url
                 t.title = snap.title
                 t.holder.pageUrl = snap.url
-                t.loading = true
-                try {
-                    t.webView.loadUrl(snap.url)
-                } catch (_: Throwable) {
-                }
+                t.pendingUrl = snap.url
             }
+            tabs.add(t)
         }
         var chosen: BrowserTab? = null
         if (startTarget != null && !startIsStream) {
@@ -1065,14 +1187,11 @@ fun BrowserScreen(
                     destroyTab(drop)
                 }
                 val t = createTab(false)
-                tabs.add(t)
                 t.atHome = false
                 t.currentUrl = startTarget
-                t.loading = true
-                try {
-                    t.webView.loadUrl(startTarget)
-                } catch (_: Throwable) {
-                }
+                t.title = StreamDetector.hostOf(startTarget)
+                t.pendingUrl = startTarget
+                tabs.add(t)
                 chosen = t
             }
         }
@@ -1083,11 +1202,8 @@ fun BrowserScreen(
             if (last.isNotBlank() && !startIsStream) {
                 t.atHome = false
                 t.currentUrl = last
-                t.loading = true
-                try {
-                    t.webView.loadUrl(last)
-                } catch (_: Throwable) {
-                }
+                t.title = StreamDetector.hostOf(last)
+                t.pendingUrl = last
             }
             chosen = t
         }
@@ -1101,28 +1217,23 @@ fun BrowserScreen(
             address = TextFieldValue(u, TextRange(u.length))
             if (!active.private) urlChanged.value(u)
         }
+        setCookieMode(active.private)
+        ensureLoaded(active)
         updateActiveNormalIndex()
         persistTabs()
     }
 
     DisposableEffect(Unit) {
         onDispose {
-            val hadPrivate = tabs.any { it.private }
             try {
                 persistTabs()
             } catch (_: Throwable) {
             }
             tabs.toList().forEach { destroyTab(it) }
             tabs.clear()
-            if (hadPrivate) {
-                try {
-                    val cm = CookieManager.getInstance()
-                    cm.removeAllCookies(null)
-                    cm.flush()
-                    WebStorage.getInstance().deleteAllData()
-                } catch (_: Throwable) {
-                }
-            }
+            // Leave cookies enabled for the rest of the app/process; closing
+            // private tabs never wipes the normal cookie jar.
+            setCookieMode(false)
         }
     }
 
@@ -1174,10 +1285,10 @@ fun BrowserScreen(
 
     BackHandler {
         val t = currentTab()
+        val wv = t?.webView
         when {
-            tabOverviewOpen -> tabOverviewOpen = false
             findOpen -> closeFind()
-            t != null && t.webView.canGoBack() -> t.webView.goBack()
+            wv != null && wv.canGoBack() -> wv.goBack()
             else -> onBack()
         }
     }
@@ -1337,24 +1448,20 @@ fun BrowserScreen(
             horizontalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             NavButton("◀", enabled = tab.canGoBack) {
-                tabOverviewOpen = false
-                tab.webView.goBack()
+                tab.webView?.goBack()
             }
             NavButton("▶", enabled = tab.canGoForward) {
-                tabOverviewOpen = false
-                tab.webView.goForward()
+                tab.webView?.goForward()
             }
             NavButton(
                 if (tab.loading) "✕" else "⟳",
                 enabled = tab.loading || pageReady
             ) {
-                tabOverviewOpen = false
                 if (tab.loading) {
-                    tab.webView.stopLoading()
+                    tab.webView?.stopLoading()
                     tab.loading = false
                 } else {
-                    tab.error = null
-                    tab.webView.reload()
+                    reloadTab(tab)
                 }
             }
             NavButton("⌂", enabled = !tab.atHome) { goHome() }
@@ -1365,17 +1472,43 @@ fun BrowserScreen(
             ) { toggleBookmark() }
             NavButton("Find", enabled = pageReady) {
                 if (!tab.atHome && tab.currentUrl.isNotBlank()) {
-                    tabOverviewOpen = false
                     findOpen = true
                 }
             }
             Spacer(Modifier.weight(1f))
-            TabSwitcherButton(
-                count = tabs.size,
-                privateActive = tab.private,
-                active = tabOverviewOpen,
-                onClick = { tabOverviewOpen = !tabOverviewOpen }
-            )
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 4.dp)
+                .horizontalScroll(tabStripScroll),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            tabs.forEach { item ->
+                TabChip(
+                    label = tabLabel(item),
+                    selected = item.id == tab.id,
+                    privateTab = item.private,
+                    onSelect = { switchTab(item.id) },
+                    onClose = { closeTab(item.id) }
+                )
+            }
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            ) {
+                Text(
+                    "+",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier
+                        .clickable { addTab(false) }
+                        .padding(horizontal = 12.dp, vertical = 2.dp)
+                )
+            }
         }
 
         if (findOpen) {
@@ -1475,10 +1608,7 @@ fun BrowserScreen(
                 )
                 if (!tab.atHome) {
                     TextButton(
-                        onClick = {
-                            tab.error = null
-                            tab.webView.reload()
-                        },
+                        onClick = { reloadTab(tab) },
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                         modifier = Modifier.height(32.dp)
                     ) { Text("Retry", style = MaterialTheme.typography.labelMedium) }
@@ -1551,36 +1681,18 @@ fun BrowserScreen(
                 .weight(1f)
                 .padding(top = 6.dp)
         ) {
-            key(tab.id) {
+            key(tab.id, tab.webViewGeneration) {
                 AndroidView(
-                    factory = { tab.webView },
+                    // Re-runs after a renderer crash (generation changes), so
+                    // the dead WebView is replaced with a fresh one.
+                    factory = { ensureWebView(tab) },
                     modifier = Modifier.fillMaxSize(),
                     onRelease = { view ->
                         (view.parent as? ViewGroup)?.removeView(view)
                     }
                 )
             }
-            if (tabOverviewOpen) {
-                TabOverview(
-                    tabs = tabs,
-                    activeId = tab.id,
-                    onSelect = { id ->
-                        tabOverviewOpen = false
-                        switchTab(id)
-                    },
-                    onClose = { id -> closeTab(id) },
-                    onNewTab = {
-                        tabOverviewOpen = false
-                        addTab(false)
-                    },
-                    onNewPrivateTab = {
-                        tabOverviewOpen = false
-                        addTab(true)
-                    },
-                    onCloseAll = { closeAllTabs() },
-                    modifier = Modifier.fillMaxSize()
-                )
-            } else if (tab.atHome) {
+            if (tab.atHome) {
                 BrowserHomePane(
                     bookmarks = bookmarks,
                     quickLinks = quickLinks,
@@ -1704,11 +1816,11 @@ fun BrowserScreen(
                     }
                     LinkAction("Open in new tab") {
                         linkDialog = null
-                        addTab(false, link)
+                        addTab(false, link, activateNew = false)
                     }
                     LinkAction("Open in private tab") {
                         linkDialog = null
-                        addTab(true, link)
+                        addTab(true, link, activateNew = false)
                     }
                     LinkAction("Copy link") {
                         linkDialog = null
@@ -1751,301 +1863,66 @@ fun BrowserScreen(
 }
 
 @Composable
-private fun TabSwitcherButton(
-    count: Int,
-    privateActive: Boolean,
-    active: Boolean,
-    onClick: () -> Unit
+private fun TabChip(
+    label: String,
+    selected: Boolean,
+    privateTab: Boolean,
+    onSelect: () -> Unit,
+    onClose: () -> Unit
 ) {
     val bg = when {
-        privateActive -> MaterialTheme.colorScheme.tertiaryContainer
-        active -> MaterialTheme.colorScheme.primaryContainer
+        selected && privateTab -> MaterialTheme.colorScheme.tertiaryContainer
+        selected -> MaterialTheme.colorScheme.primaryContainer
         else -> MaterialTheme.colorScheme.surfaceVariant
     }
     val fg = when {
-        privateActive -> MaterialTheme.colorScheme.onTertiaryContainer
-        active -> MaterialTheme.colorScheme.onPrimaryContainer
-        else -> MaterialTheme.colorScheme.onSurface
+        selected && privateTab -> MaterialTheme.colorScheme.onTertiaryContainer
+        selected -> MaterialTheme.colorScheme.onPrimaryContainer
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
     val borderColor = when {
-        active && privateActive -> MaterialTheme.colorScheme.tertiary
-        active -> MaterialTheme.colorScheme.primary
-        privateActive -> MaterialTheme.colorScheme.tertiary
+        selected && privateTab -> MaterialTheme.colorScheme.tertiary
+        selected -> MaterialTheme.colorScheme.primary
+        privateTab -> MaterialTheme.colorScheme.tertiary
         else -> MaterialTheme.colorScheme.outlineVariant
     }
     Surface(
         shape = RoundedCornerShape(8.dp),
         color = bg,
-        border = BorderStroke(1.dp, borderColor),
-        modifier = Modifier.clickable(onClick = onClick)
+        border = BorderStroke(1.dp, borderColor)
     ) {
-        Box(
-            modifier = Modifier.widthIn(min = 36.dp).height(36.dp),
-            contentAlignment = Alignment.Center
-        ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                count.coerceAtMost(99).toString(),
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.Bold,
-                color = fg
+                label,
+                style = MaterialTheme.typography.labelMedium,
+                color = fg,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .widthIn(max = 120.dp)
+                    .clickable(onClick = onSelect)
+                    .padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp)
+            )
+            Text(
+                "✕",
+                style = MaterialTheme.typography.labelSmall,
+                color = fg,
+                modifier = Modifier
+                    .clickable(onClick = onClose)
+                    .padding(horizontal = 8.dp, vertical = 6.dp)
             )
         }
     }
 }
 
-@Composable
-private fun TabOverview(
-    tabs: List<BrowserTab>,
-    activeId: Long,
-    onSelect: (Long) -> Unit,
-    onClose: (Long) -> Unit,
-    onNewTab: () -> Unit,
-    onNewPrivateTab: () -> Unit,
-    onCloseAll: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val interaction = remember { MutableInteractionSource() }
-    val normal = tabs.filter { !it.private }
-    val privates = tabs.filter { it.private }
-    Surface(
-        modifier = modifier.clickable(
-            interactionSource = interaction,
-            indication = null
-        ) { /* consume taps so the WebView underneath is not touched */ },
-        color = MaterialTheme.colorScheme.background
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 4.dp, vertical = 6.dp)
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    "Tabs",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    tabs.size.toString(),
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(Modifier.weight(1f))
-                TextButton(onClick = onCloseAll) { Text("Close all") }
-            }
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-            ) {
-                if (normal.isNotEmpty()) {
-                    Text(
-                        "OPEN TABS",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(start = 4.dp, top = 4.dp, bottom = 6.dp)
-                    )
-                    TabGrid(normal, activeId, onSelect, onClose)
-                }
-                if (privates.isNotEmpty()) {
-                    Spacer(Modifier.height(12.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            "PRIVATE TABS",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.tertiary,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            "not saved · cookies cleared on close",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    Spacer(Modifier.height(6.dp))
-                    TabGrid(privates, activeId, onSelect, onClose)
-                }
-                if (tabs.isEmpty()) {
-                    Text(
-                        "No tabs open",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(8.dp)
-                    )
-                }
-            }
-            Spacer(Modifier.height(8.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Button(
-                    onClick = onNewTab,
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
-                ) { Text("+ New tab", maxLines = 1) }
-                OutlinedButton(
-                    onClick = onNewPrivateTab,
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        contentColor = MaterialTheme.colorScheme.tertiary
-                    )
-                ) { Text("+ Private tab", maxLines = 1) }
-            }
-        }
+private fun tabLabel(t: BrowserTab): String {
+    val base = when {
+        t.atHome -> "Home"
+        t.title.isNotBlank() -> t.title
+        t.currentUrl.isNotBlank() -> StreamDetector.hostOf(t.currentUrl)
+        else -> "Home"
     }
-}
-
-@Composable
-private fun TabGrid(
-    list: List<BrowserTab>,
-    activeId: Long,
-    onSelect: (Long) -> Unit,
-    onClose: (Long) -> Unit
-) {
-    Column(Modifier.fillMaxWidth()) {
-        list.chunked(2).forEach { rowTabs ->
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                rowTabs.forEach { t ->
-                    TabCard(
-                        tab = t,
-                        active = t.id == activeId,
-                        onSelect = { onSelect(t.id) },
-                        onClose = { onClose(t.id) },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-                if (rowTabs.size == 1) {
-                    Spacer(Modifier.weight(1f))
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun TabCard(
-    tab: BrowserTab,
-    active: Boolean,
-    onSelect: () -> Unit,
-    onClose: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val borderColor = when {
-        active && tab.private -> MaterialTheme.colorScheme.tertiary
-        active -> MaterialTheme.colorScheme.primary
-        tab.private -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.55f)
-        else -> MaterialTheme.colorScheme.outlineVariant
-    }
-    val bg = when {
-        active && tab.private -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f)
-        active -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-        tab.private -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.75f)
-        else -> MaterialTheme.colorScheme.surfaceVariant
-    }
-    val title = when {
-        tab.atHome -> "New tab"
-        tab.title.isNotBlank() -> tab.title
-        tab.currentUrl.isNotBlank() -> StreamDetector.hostOf(tab.currentUrl)
-        else -> "New tab"
-    }
-    val subtitle = if (tab.atHome) "Home" else StreamDetector.hostOf(tab.currentUrl)
-
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = bg,
-        border = BorderStroke(if (active) 2.dp else 1.dp, borderColor),
-        modifier = modifier.height(118.dp)
-    ) {
-        Box(Modifier.fillMaxSize()) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clickable(onClick = onSelect)
-                    .padding(start = 12.dp, top = 10.dp, end = 38.dp, bottom = 10.dp)
-            ) {
-                Row(
-                    modifier = Modifier.height(18.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (tab.private) {
-                        TabBadge(
-                            text = "Private",
-                            bg = MaterialTheme.colorScheme.tertiaryContainer,
-                            fg = MaterialTheme.colorScheme.onTertiaryContainer
-                        )
-                        if (active) Spacer(Modifier.width(4.dp))
-                    }
-                    if (active) {
-                        TabBadge(
-                            text = "Active",
-                            bg = MaterialTheme.colorScheme.primaryContainer,
-                            fg = MaterialTheme.colorScheme.onPrimaryContainer
-                        )
-                    }
-                }
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    title,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(Modifier.weight(1f))
-                Text(
-                    subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            Surface(
-                shape = RoundedCornerShape(50),
-                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(6.dp)
-                    .clickable(onClick = onClose)
-            ) {
-                Box(
-                    modifier = Modifier.widthIn(min = 28.dp).height(28.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        "✕",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun TabBadge(text: String, bg: Color, fg: Color) {
-    Surface(shape = RoundedCornerShape(4.dp), color = bg) {
-        Text(
-            text,
-            style = MaterialTheme.typography.labelSmall,
-            color = fg,
-            fontWeight = FontWeight.Bold,
-            maxLines = 1,
-            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
-        )
-    }
+    return if (t.private) "Private · $base" else base
 }
 
 @Composable
@@ -2125,7 +2002,8 @@ private fun BrowserHomePane(
                 ) {
                     Text(
                         "This private tab doesn't save pages to history, the tab restore list or the last-page pref. " +
-                            "Cookies and site storage are cleared when you close the last private tab.",
+                            "Cookies are rejected while a private tab is in front, so the normal cookie jar is never touched or wiped. " +
+                            "Other site storage is shared with normal tabs; use Clear browsing data to remove it.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onTertiaryContainer,
                         modifier = Modifier.padding(10.dp)

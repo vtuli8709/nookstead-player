@@ -2,8 +2,8 @@ package com.vtuli8709.nookstead.core.bridge
 
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.BufferedInputStream
+import java.io.InputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -103,8 +103,11 @@ class StreamBridgeServer(
 
     private fun handle(client: Socket) {
         client.soTimeout = 5_000
-        val input = BufferedReader(InputStreamReader(client.getInputStream(), Charsets.UTF_8))
-        val requestLine = input.readLine() ?: return
+        // Read raw bytes: Content-Length counts UTF-8 bytes, not chars. Using a
+        // Reader here made bodies with non-ASCII titles (emoji, accents, CJK)
+        // block until the socket timeout because read() waited for more chars.
+        val input: InputStream = BufferedInputStream(client.getInputStream())
+        val requestLine = readLineBytes(input) ?: return
         val parts = requestLine.split(" ")
         if (parts.size < 2) return
         val method = parts[0].uppercase()
@@ -113,7 +116,7 @@ class StreamBridgeServer(
         var contentLength = 0
         var origin = ""
         while (true) {
-            val line = input.readLine() ?: break
+            val line = readLineBytes(input) ?: break
             if (line.isEmpty()) break
             val colon = line.indexOf(':')
             if (colon <= 0) continue
@@ -122,19 +125,19 @@ class StreamBridgeServer(
                 "origin" -> origin = line.substring(colon + 1).trim()
             }
         }
-        if (contentLength > MAX_BODY_BYTES) {
+        if (contentLength < 0 || contentLength > MAX_BODY_BYTES) {
             respond(client, 413, "Payload Too Large", "{\"ok\":false,\"error\":\"too large\"}", origin)
             return
         }
         val body = if (contentLength > 0) {
-            val buffer = CharArray(contentLength)
+            val bytes = ByteArray(contentLength)
             var read = 0
             while (read < contentLength) {
-                val n = input.read(buffer, read, contentLength - read)
+                val n = input.read(bytes, read, contentLength - read)
                 if (n < 0) break
                 read += n
             }
-            String(buffer, 0, read)
+            String(bytes, 0, read, Charsets.UTF_8)
         } else {
             ""
         }
@@ -218,6 +221,23 @@ class StreamBridgeServer(
             }
             else -> respond(client, 404, "Not Found", "{\"ok\":false,\"error\":\"not found\"}", origin)
         }
+    }
+
+    /** Reads one CRLF/LF-terminated header line as UTF-8 without consuming the next line. */
+    private fun readLineBytes(input: InputStream): String? {
+        val out = java.io.ByteArrayOutputStream(64)
+        while (true) {
+            val b = input.read()
+            if (b < 0) {
+                if (out.size() == 0) return null
+                break
+            }
+            if (b == '\n'.code) break
+            out.write(b)
+        }
+        val bytes = out.toByteArray()
+        val end = if (bytes.isNotEmpty() && bytes[bytes.size - 1] == '\r'.code.toByte()) bytes.size - 1 else bytes.size
+        return String(bytes, 0, end, Charsets.UTF_8)
     }
 
     private fun respond(client: Socket, status: Int, reason: String, json: String, origin: String) {

@@ -26,7 +26,15 @@ class BridgeService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        startForeground(NOTIFICATION_ID, buildNotification())
+        try {
+            startForeground(NOTIFICATION_ID, buildNotification())
+        } catch (_: Exception) {
+            // Starting a foreground service can be refused by the system
+            // (background restriction, missing type). Stop cleanly instead of
+            // crashing the app with a ForegroundServiceStartNotAllowedException.
+            stopSelf()
+            return
+        }
         val state = NooksteadState.get(this)
         bridge = StreamBridgeServer(
             appVersion = APP_VERSION,
@@ -60,6 +68,20 @@ class BridgeService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+
+    /**
+     * Android 14+: a dataSync foreground service is stopped by the system
+     * after its time limit. Without this callback the process is killed with
+     * a ForegroundServiceDidNotStopInTimeException (a crash on Android 15).
+     */
+    override fun onTimeout(startId: Int) {
+        stopSelf(startId)
+    }
+
+    /** Android 15+ overload that also tells us which foreground type timed out. */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopSelf(startId)
+    }
 
     override fun onDestroy() {
         bridge?.stop()

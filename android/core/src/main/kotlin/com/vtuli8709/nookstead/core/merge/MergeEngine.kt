@@ -127,16 +127,48 @@ object MergeEngine {
 
     /** Newest first, stale tombstones dropped, live channels capped at 500. */
     fun finalize(channels: List<Channel>, nowMillis: Long = System.currentTimeMillis()): List<Channel> {
-        val live = gcTombstones(channels, nowMillis).sortedWith(
-            compareByDescending<Channel> { tsOf(it) }
-                .thenByDescending { Schema.parseMillis(it.savedAt) ?: 0L }
+        val cutoff = nowMillis - Schema.TOMBSTONE_MS
+        // Parse timestamps once per channel instead of inside the comparator:
+        // ISO parsing is expensive and dominated large-library syncs.
+        class Keyed(val channel: Channel, val ts: Long, val saved: Long, val deleted: Boolean)
+        val keyed = ArrayList<Keyed>(channels.size)
+        for (channel in channels) {
+            val deleted = !channel.deletedAt.isNullOrEmpty()
+            if (deleted) {
+                val delMs = Schema.parseMillis(channel.deletedAt)
+                if (delMs == null || delMs < cutoff) continue
+            }
+            val savedMs = Schema.parseMillis(channel.savedAt) ?: 0L
+            val ts = Schema.parseMillis(channel.updatedAt) ?: savedMs
+            keyed.add(Keyed(channel, ts, savedMs, deleted))
+        }
+        keyed.sortWith(
+            compareByDescending<Keyed> { it.ts }
+                .thenByDescending { it.saved }
         )
-        val alive = live.filter { it.deletedAt.isNullOrEmpty() }.take(Schema.MAX_CHANNELS)
-        val dead = live.filter { !it.deletedAt.isNullOrEmpty() }.take(Schema.MAX_CHANNELS)
+        // Two channels sharing an id break list keys, selection and playback.
+        val seenIds = HashSet<String>(keyed.size * 2)
+        fun uniqueId(channel: Channel): Channel {
+            if (channel.id.isNotEmpty() && seenIds.add(channel.id)) return channel
+            var id: String
+            do {
+                id = Schema.newId()
+            } while (!seenIds.add(id))
+            return channel.copy(id = id)
+        }
+        val alive = ArrayList<Channel>(minOf(keyed.size, Schema.MAX_CHANNELS))
+        val dead = ArrayList<Channel>()
+        for (entry in keyed) {
+            if (entry.deleted) {
+                if (dead.size < Schema.MAX_CHANNELS) dead.add(uniqueId(entry.channel))
+            } else if (alive.size < Schema.MAX_CHANNELS) {
+                alive.add(uniqueId(entry.channel))
+            }
+        }
         return alive + dead
     }
 
-    /** Canonicalize a list; deduplicates by normalized URL. */
+    /** Canonicalize a list; deduplicates by normalized URL and ensures unique ids. */
     fun migrate(
         channels: List<Channel>,
         nowMillis: Long = System.currentTimeMillis()
@@ -152,7 +184,22 @@ object MergeEngine {
                 record
             }
         }
-        return Library(Schema.VERSION, finalize(byKey.values.toList(), nowMillis))
+        // Re-assign ids that collide across two different URLs (bad imports or
+        // old sync bugs) so every channel has a stable unique identity.
+        val usedIds = HashSet<String>(byKey.size * 2)
+        val unique = ArrayList<Channel>(byKey.size)
+        for (record in byKey.values) {
+            if (record.id.isNotEmpty() && usedIds.add(record.id)) {
+                unique.add(record)
+            } else {
+                var id: String
+                do {
+                    id = Schema.newId()
+                } while (!usedIds.add(id))
+                unique.add(record.copy(id = id))
+            }
+        }
+        return Library(Schema.VERSION, finalize(unique, nowMillis))
     }
 
     /**
@@ -167,31 +214,36 @@ object MergeEngine {
         val localMigrated = migrate(local.channels, nowMillis)
         val incomingMigrated = migrate(incoming.channels, nowMillis)
         val out = localMigrated.channels.toMutableList()
-        val byKey = HashMap<String, Channel>()
-        val byId = HashMap<String, Channel>()
-        for (channel in out) {
-            byKey[Schema.normalizeUrl(channel.url)] = channel
-            byId[channel.id] = channel
+        // Index lookups: the old `out.indexOfFirst { it === hit }` made every
+        // merge O(n^2) on large libraries.
+        val indexById = HashMap<String, Int>(out.size * 2)
+        val indexByUrl = HashMap<String, Int>(out.size * 2)
+        for (index in out.indices) {
+            val channel = out[index]
+            if (channel.id.isNotEmpty()) indexById.putIfAbsent(channel.id, index)
+            indexByUrl.putIfAbsent(Schema.normalizeUrl(channel.url), index)
         }
 
         var added = 0
         var updated = 0
         for (record in incomingMigrated.channels) {
             val clean = record.copy(health = null)
-            val hit = (if (clean.id.isNotEmpty()) byId[clean.id] else null)
-                ?: byKey[Schema.normalizeUrl(clean.url)]
-            if (hit == null) {
+            val norm = Schema.normalizeUrl(clean.url)
+            val hitIndex = (if (clean.id.isNotEmpty()) indexById[clean.id] else null)
+                ?: indexByUrl[norm]
+            if (hitIndex == null) {
+                val newIndex = out.size
                 out.add(clean)
-                byKey[Schema.normalizeUrl(clean.url)] = clean
-                byId[clean.id] = clean
+                if (clean.id.isNotEmpty()) indexById.putIfAbsent(clean.id, newIndex)
+                indexByUrl.putIfAbsent(norm, newIndex)
                 added += 1
                 continue
             }
+            val hit = out[hitIndex]
             val merged = mergeTwo(hit, clean, nowMillis) ?: continue
-            val index = out.indexOfFirst { it === hit }
-            if (index >= 0) out[index] = merged else out.add(merged)
-            byKey[Schema.normalizeUrl(merged.url)] = merged
-            byId[merged.id] = merged
+            out[hitIndex] = merged
+            if (merged.id.isNotEmpty()) indexById[merged.id] = hitIndex
+            indexByUrl[Schema.normalizeUrl(merged.url)] = hitIndex
             // Only a record that actually changed counts, otherwise every
             // sync reports the whole library as "updated".
             if (merged != hit) updated += 1
@@ -290,23 +342,127 @@ object MergeEngine {
         identity: String?,
         nowMillis: Long = System.currentTimeMillis()
     ): Library {
+        val want = identity.orEmpty()
+        if (want.isEmpty()) return migrate(library.channels, nowMillis)
+        return removeMany(library, listOf(want), nowMillis)
+    }
+
+    /** Tombstones many channels in one pass (one migrate + one finalize). */
+    fun removeMany(
+        library: Library,
+        identities: Collection<String>,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Library {
         val base = migrate(library.channels, nowMillis)
-        val channels = base.channels.toMutableList()
-        val index = findIndex(channels, identity)
-        if (index < 0) return base
+        if (identities.isEmpty()) return base
+        val wanted = identities.filter { it.isNotEmpty() }.toSet()
+        if (wanted.isEmpty()) return base
+        val wantedUrls = wanted.map { Schema.normalizeUrl(it) }.filter { it.isNotEmpty() }.toSet()
         val now = Schema.formatMillis(nowMillis)
-        channels[index] = channels[index].copy(deletedAt = now, updatedAt = now)
+        var changed = false
+        val channels = base.channels.map { channel ->
+            if (channel.deletedAt == null && (channel.id in wanted || Schema.normalizeUrl(channel.url) in wantedUrls)) {
+                changed = true
+                channel.copy(deletedAt = now, updatedAt = now)
+            } else {
+                channel
+            }
+        }
+        if (!changed) return base
         return Library(Schema.VERSION, finalize(channels, nowMillis))
     }
 
-    fun setHealth(library: Library, identity: String?, health: Health?): Library {
-        val base = migrate(library.channels)
+    /** Insert or refresh several captures with a single canonicalization pass. */
+    fun upsertMany(
+        library: Library,
+        incoming: List<Channel>,
+        nowMillis: Long = System.currentTimeMillis(),
+        revive: Boolean = true
+    ): Library {
+        val base = migrate(library.channels, nowMillis)
+        if (incoming.isEmpty()) return base
         val channels = base.channels.toMutableList()
-        val index = findIndex(channels, identity)
-        if (index < 0) return base
+        val indexById = HashMap<String, Int>(channels.size * 2)
+        val indexByUrl = HashMap<String, Int>(channels.size * 2)
+        for (index in channels.indices) {
+            val c = channels[index]
+            if (c.id.isNotEmpty()) indexById.putIfAbsent(c.id, index)
+            indexByUrl.putIfAbsent(Schema.normalizeUrl(c.url), index)
+        }
+        val now = Schema.formatMillis(nowMillis)
+        for (raw in incoming) {
+            val record = sanitize(raw, nowMillis) ?: continue
+            val norm = Schema.normalizeUrl(record.url)
+            var index = if (record.id.isNotEmpty()) indexById[record.id] else null
+            if (index == null) index = indexByUrl[norm]
+            if (index == null) {
+                val added = record.copy(
+                    savedAt = Schema.isoOr(record.savedAt, now) ?: now,
+                    updatedAt = Schema.isoOr(record.updatedAt, now) ?: now
+                )
+                val newIndex = channels.size
+                channels.add(added)
+                if (added.id.isNotEmpty()) indexById.putIfAbsent(added.id, newIndex)
+                indexByUrl.putIfAbsent(norm, newIndex)
+            } else {
+                val existing = channels[index]
+                val merged = mergeTwo(existing, record.copy(updatedAt = now), nowMillis) ?: existing
+                val updatedRecord = merged.copy(
+                    savedAt = now,
+                    updatedAt = now,
+                    deletedAt = if (revive) null else merged.deletedAt
+                )
+                channels[index] = updatedRecord
+                if (updatedRecord.id.isNotEmpty()) indexById[updatedRecord.id] = index
+                indexByUrl[Schema.normalizeUrl(updatedRecord.url)] = index
+            }
+        }
+        return Library(Schema.VERSION, finalize(channels, nowMillis))
+    }
+
+    /**
+     * Updates health for one channel in place. Health is device-local and
+     * never changes ordering, so this avoids a full migrate/finalize pass
+     * (which used to make a health check of 500 channels cost seconds).
+     */
+    fun setHealth(library: Library, identity: String?, health: Health?): Library {
+        val want = identity.orEmpty()
+        if (want.isEmpty()) return library
+        val wantUrl = Schema.normalizeUrl(want)
+        val normalized = Health.normalize(health)
+        var changed = false
+        val channels = library.channels.map { channel ->
+            val hit = channel.id == want ||
+                (wantUrl.isNotEmpty() && Schema.normalizeUrl(channel.url) == wantUrl)
+            if (hit && channel.health != normalized) {
+                changed = true
+                channel.copy(health = normalized)
+            } else {
+                channel
+            }
+        }
         // Deliberately does not touch updatedAt: health must not win a merge.
-        channels[index] = channels[index].copy(health = Health.normalize(health))
-        return Library(Schema.VERSION, channels)
+        return if (changed) Library(library.schemaVersion, channels) else library
+    }
+
+    /** Batch form of [setHealth] keyed by channel id; one list copy total. */
+    fun setHealthBatch(library: Library, byId: Map<String, Health?>): Library {
+        if (byId.isEmpty()) return library
+        var changed = false
+        val channels = library.channels.map { channel ->
+            if (!byId.containsKey(channel.id)) {
+                channel
+            } else {
+                val normalized = Health.normalize(byId[channel.id])
+                if (normalized == channel.health) {
+                    channel
+                } else {
+                    changed = true
+                    channel.copy(health = normalized)
+                }
+            }
+        }
+        return if (changed) Library(library.schemaVersion, channels) else library
     }
 
     fun clear(): Library = Library.empty()

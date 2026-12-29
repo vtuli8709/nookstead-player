@@ -45,7 +45,7 @@ object NooksteadJson {
         expiredSince = text(json, "expiredSince")
     )
 
-    fun channelToJson(channel: Channel): JSONObject = JSONObject().apply {
+    fun channelToJson(channel: Channel, includeHealth: Boolean = true): JSONObject = JSONObject().apply {
         put("id", channel.id)
         put("url", channel.url)
         put("type", channel.type)
@@ -64,7 +64,9 @@ object NooksteadJson {
         // False flags are omitted, exactly like the desktop sanitizer.
         if (channel.customTitle) put("customTitle", true)
         if (channel.customCategory) put("customCategory", true)
-        channel.health?.let { put("health", healthToJson(it)) }
+        // Health is device-local. It stays on disk, but sync/export payloads
+        // omit it so check results never leave this device.
+        if (includeHealth) channel.health?.let { put("health", healthToJson(it)) }
     }
 
     fun channelFromJson(json: JSONObject): Channel = Channel(
@@ -87,8 +89,8 @@ object NooksteadJson {
         health = json.optJSONObject("health")?.let(::healthFromJson)
     )
 
-    fun channelsToJson(channels: List<Channel>): JSONArray = JSONArray().apply {
-        channels.forEach { put(channelToJson(it)) }
+    fun channelsToJson(channels: List<Channel>, includeHealth: Boolean = true): JSONArray = JSONArray().apply {
+        channels.forEach { put(channelToJson(it, includeHealth)) }
     }
 
     fun channelsFromJson(array: JSONArray): List<Channel> {
@@ -110,7 +112,8 @@ object NooksteadJson {
         val channels = if (includeTombstones) base.channels else MergeEngine.alive(base.channels)
         return JSONObject().apply {
             put("schemaVersion", Schema.VERSION)
-            put("channels", channelsToJson(channels))
+            // LAN/cloud sync payloads must not carry device-local health.
+            put("channels", channelsToJson(channels, includeHealth = false))
         }
     }
 
@@ -146,7 +149,8 @@ object NooksteadJson {
             put("categories", JSONArray().apply {
                 Schema.ASSIGNABLE_CATEGORIES.forEach { put(it) }
             })
-            put("channels", channelsToJson(channels))
+            // Exported files are shared; keep device-local health out.
+            put("channels", channelsToJson(channels, includeHealth = false))
         }
     }
 

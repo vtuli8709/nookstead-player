@@ -15,6 +15,7 @@ import com.vtuli8709.nookstead.core.json.NooksteadJson
 import com.vtuli8709.nookstead.core.merge.MergeEngine
 import com.vtuli8709.nookstead.core.model.DeviceInfo
 import com.vtuli8709.nookstead.core.model.Channel
+import com.vtuli8709.nookstead.core.model.Health
 import com.vtuli8709.nookstead.core.model.Library
 import com.vtuli8709.nookstead.core.model.MergeStats
 import com.vtuli8709.nookstead.core.storage.DeviceNames
@@ -32,6 +33,7 @@ import com.vtuli8709.nookstead.core.update.Version
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -45,7 +47,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicInteger
 
-const val APP_VERSION = "0.2.3"
+const val APP_VERSION = "0.2.4"
 
 /** App state shared by the phone composables. */
 class NooksteadAppState(context: Context) {
@@ -62,6 +64,10 @@ class NooksteadAppState(context: Context) {
 
     /** Serializes LAN, cloud and automatic syncs. */
     private val syncMutex = Mutex()
+    /** Serializes every read-modify-write of [library] (health, edits, syncs). */
+    private val libraryMutex = Mutex()
+    /** Bumped when the connection changes so in-flight syncs cannot write stale data. */
+    private val connectionGeneration = AtomicInteger(0)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var autoSyncJob: Job? = null
 
@@ -101,13 +107,25 @@ class NooksteadAppState(context: Context) {
             desktopName = result.desktopName.ifEmpty { "Desktop" },
             pairedAt = Schema.nowIso()
         )
-        withContext(Dispatchers.IO) {
-            pairingStore.save(connection)
-            libraryStore.save(result.library)
-            prefs.edit().putString(KEY_LAST_HOST, base).apply()
+        // Pairing must not wipe channels saved on this device before pairing:
+        // merge the desktop library with whatever is already here.
+        connectionGeneration.incrementAndGet()
+        autoSyncJob?.cancel()
+        autoSyncJob = null
+        val merged = libraryMutex.withLock {
+            val current = library
+            val next = withContext(Dispatchers.Default) {
+                keepLocalHealth(MergeEngine.mergeLibraries(current, result.library).library, current)
+            }
+            withContext(Dispatchers.IO) {
+                pairingStore.save(connection)
+                libraryStore.save(next)
+                prefs.edit().putString(KEY_LAST_HOST, base).apply()
+            }
+            library = next
+            next
         }
         pairing = connection
-        library = result.library
         lastHost = base
         lastSyncedAt = Schema.nowIso()
         prefs.edit().putString(KEY_LAST_SYNC, lastSyncedAt).apply()
@@ -124,6 +142,7 @@ class NooksteadAppState(context: Context) {
             if (cloudSession != null) return@withLock syncCloudLocked()
             throw IllegalStateException("Not connected to a desktop")
         }
+        val generation = connectionGeneration.get()
         val local = library
         val result = withContext(Dispatchers.IO) {
             client.push(
@@ -133,27 +152,37 @@ class NooksteadAppState(context: Context) {
                 DeviceInfo(name = deviceName, app = "Nookstead Player", version = APP_VERSION)
             )
         }
-        val merged = keepLocalHealth(MergeEngine.mergeLibraries(local, result.library).library)
-        withContext(Dispatchers.IO) {
-            libraryStore.save(merged)
+        if (generation != connectionGeneration.get()) return@withLock null
+        // Merge against the *current* library, not the snapshot we pushed:
+        // edits or health results may have arrived during the round trip.
+        val stats = libraryMutex.withLock {
+            val current = library
+            val merged = withContext(Dispatchers.Default) {
+                keepLocalHealth(MergeEngine.mergeLibraries(current, result.library).library, current)
+            }
+            if (generation == connectionGeneration.get()) {
+                withContext(Dispatchers.IO) { libraryStore.save(merged) }
+                library = merged
+            }
+            result.stats
         }
-        library = merged
+        if (generation != connectionGeneration.get()) return@withLock null
         lastSyncedAt = Schema.nowIso()
         prefs.edit().putString(KEY_LAST_SYNC, lastSyncedAt).apply()
-        result.stats
+        stats
     }
 
     /**
      * Health is device-local, so a merge must not roll back the check results
      * that arrived while the sync's network round trip was in flight.
      */
-    private fun keepLocalHealth(merged: Library): Library {
-        var next = merged
-        for (channel in library.channels) {
+    private fun keepLocalHealth(merged: Library, local: Library): Library {
+        val byId = HashMap<String, Health?>(local.channels.size * 2)
+        for (channel in local.channels) {
             val health = channel.health ?: continue
-            next = MergeEngine.setHealth(next, channel.id, health)
+            byId[channel.id] = health
         }
-        return next
+        return MergeEngine.setHealthBatch(merged, byId)
     }
 
     /**
@@ -195,13 +224,7 @@ class NooksteadAppState(context: Context) {
     suspend fun deleteChannels(identities: Collection<String>) {
         if (identities.isEmpty()) return
         val ids = identities.toSet()
-        updateLibrary { lib ->
-            var next = lib
-            for (id in ids) {
-                next = MergeEngine.remove(next, id)
-            }
-            next
-        }
+        updateLibrary { lib -> MergeEngine.removeMany(lib, ids) }
     }
 
     /**
@@ -217,47 +240,65 @@ class NooksteadAppState(context: Context) {
         if (targets.isEmpty()) return 0
         val checker = healthChecker
         val done = AtomicInteger(0)
-        val results = coroutineScope {
-            val permits = Semaphore(concurrency)
-            targets.map { channel ->
-                async(Dispatchers.IO) {
-                    permits.withPermit {
-                        val health = checker.check(channel)
-                        val count = done.incrementAndGet()
-                        // Apply as they arrive so the badges update live.
-                        withContext(Dispatchers.Main) {
-                            val previous = library.channels.firstOrNull { it.id == channel.id }?.health
-                            library = MergeEngine.setHealth(
-                                library,
-                                channel.id,
-                                ChannelExpiry.withExpiry(previous, health)
-                            )
-                            onProgress(count, targets.size)
+        val results = try {
+            coroutineScope {
+                val permits = Semaphore(concurrency)
+                targets.map { channel ->
+                    async(Dispatchers.IO) {
+                        permits.withPermit {
+                            val health = checker.check(channel)
+                            val count = done.incrementAndGet()
+                            // Apply as they arrive so the badges update live. setHealth
+                            // is an in-place list copy (no migrate/finalize) and the
+                            // mutation is serialized with edits and syncs.
+                            withContext(Dispatchers.Main) {
+                                libraryMutex.withLock {
+                                    val current = library
+                                    val previous = current.channels.firstOrNull { it.id == channel.id }?.health
+                                    val updated = MergeEngine.setHealth(
+                                        current,
+                                        channel.id,
+                                        ChannelExpiry.withExpiry(previous, health)
+                                    )
+                                    if (updated !== current) library = updated
+                                }
+                                onProgress(count, targets.size)
+                            }
+                            channel.id to health
                         }
-                        channel.id to health
+                    }
+                }.awaitAll()
+            }
+        } finally {
+            // Persist whatever results arrived, even when the caller is
+            // cancelled (e.g. playback starts and background checks stop).
+            // Expired channels are only hidden; deleting them stays an
+            // explicit user action (no silent 7-day tombstoning).
+            withContext(NonCancellable + Dispatchers.Main) {
+                libraryMutex.withLock {
+                    if (done.get() > 0) {
+                        val current = library
+                        withContext(Dispatchers.IO) { libraryStore.save(current) }
                     }
                 }
-            }.awaitAll()
+            }
         }
-        // Anything that has stayed expired for a week is tombstoned, so the
-        // delete syncs to every device.
-        val pruned = ChannelExpiry.prune(library)
-        withContext(Dispatchers.IO) {
-            libraryStore.save(pruned.library)
-        }
-        library = pruned.library
         return results.count { it.second.state == StreamHealthChecker.STATE_LIVE }
     }
 
-    /** Runs the 7-day expiry rule without a fresh check (e.g. on app open). */
+    /** Runs the 7-day expiry rule on explicit request (never automatically). */
     suspend fun pruneExpired(): Int {
-        val pruned = ChannelExpiry.prune(library)
-        if (pruned.removed == 0) return 0
-        withContext(Dispatchers.IO) {
-            libraryStore.save(pruned.library)
+        val removed = libraryMutex.withLock {
+            val current = library
+            val pruned = withContext(Dispatchers.Default) { ChannelExpiry.prune(current) }
+            if (pruned.removed > 0) {
+                withContext(Dispatchers.IO) { libraryStore.save(pruned.library) }
+                library = pruned.library
+            }
+            pruned.removed
         }
-        library = pruned.library
-        return pruned.removed
+        if (removed > 0) scheduleAutoSync()
+        return removed
     }
 
     /** Tombstones every channel whose last check said it is offline. */
@@ -268,23 +309,31 @@ class NooksteadAppState(context: Context) {
 
     /** Tombstones every alive channel whose health state is in [states]. */
     suspend fun deleteByStates(states: Set<String>): Int {
-        val result = ChannelExpiry.tombstone(library, states)
-        if (result.removed == 0) return 0
-        withContext(Dispatchers.IO) {
-            libraryStore.save(result.library)
+        val removed = libraryMutex.withLock {
+            val current = library
+            val result = withContext(Dispatchers.Default) { ChannelExpiry.tombstone(current, states) }
+            if (result.removed > 0) {
+                withContext(Dispatchers.IO) { libraryStore.save(result.library) }
+                library = result.library
+            }
+            result.removed
         }
-        library = result.library
-        scheduleAutoSync()
-        return result.removed
+        if (removed > 0) scheduleAutoSync()
+        return removed
     }
 
-    private suspend fun updateLibrary(transform: (Library) -> Library) {
-        val next = transform(library)
-        withContext(Dispatchers.IO) {
-            libraryStore.save(next)
+    private suspend fun updateLibrary(transform: (Library) -> Library): Library {
+        val next = libraryMutex.withLock {
+            val current = library
+            val computed = withContext(Dispatchers.Default) { transform(current) }
+            if (computed !== current) {
+                withContext(Dispatchers.IO) { libraryStore.save(computed) }
+                library = computed
+            }
+            computed
         }
-        library = next
         scheduleAutoSync()
+        return next
     }
 
     /** Full library as an export envelope, tombstones included. */
@@ -296,12 +345,14 @@ class NooksteadAppState(context: Context) {
 
     /** Merge an exported file into this device's library (file transport). */
     suspend fun importLibrary(text: String): MergeStats {
-        val incoming = NooksteadJson.parseLibrary(text)
-        val result = MergeEngine.mergeLibraries(library, incoming)
-        withContext(Dispatchers.IO) {
-            libraryStore.save(result.library)
+        val incoming = withContext(Dispatchers.IO) { NooksteadJson.parseLibrary(text) }
+        val result = libraryMutex.withLock {
+            val current = library
+            val merged = withContext(Dispatchers.Default) { MergeEngine.mergeLibraries(current, incoming) }
+            withContext(Dispatchers.IO) { libraryStore.save(merged.library) }
+            library = merged.library
+            merged
         }
-        library = result.library
         scheduleAutoSync()
         return result.stats
     }
@@ -371,9 +422,13 @@ class NooksteadAppState(context: Context) {
      * update is posted to the main thread. Returns how many were accepted.
      */
     suspend fun upsertSharedUrl(text: String): Channel {
-        val url = extractSharedUrl(text)
+        val url = extractSharedUrl(text).trim()
         require(url.isNotBlank()) { "No stream link found" }
-        return upsertSharedChannel(url = url, title = url.substringAfterLast('/').substringBefore('?').ifBlank { "Shared stream" }, referer = "", origin = "", type = "")
+        // Classify so HLS/DASH links get the right MediaSource instead of
+        // being treated as progressive files.
+        val type = com.vtuli8709.nookstead.mobile.browser.StreamDetector.classify(url, "")
+        val title = url.substringAfterLast('/').substringBefore('?').ifBlank { "Shared stream" }
+        return upsertSharedChannel(url = url, title = title, referer = "", origin = "", type = type)
     }
 
     suspend fun upsertSharedChannel(url: String, title: String, referer: String, origin: String, type: String): Channel {
@@ -449,25 +504,14 @@ class NooksteadAppState(context: Context) {
         return saved
     }
 
-    private fun extractSharedUrl(text: String): String {
-        val trimmed = text.trim()
-        if (trimmed.isEmpty()) return ""
-        val direct = trimmed.lineSequence().map { it.trim() }
-            .firstOrNull { it.startsWith("http://") || it.startsWith("https://") }
-        if (direct != null) return direct.split(Regex("\\s+")).first()
-        val match = Regex("https?://[^\\s\"'<>]+").find(trimmed)
-        return match?.value ?: ""
-    }
+    private fun extractSharedUrl(text: String): String =
+        com.vtuli8709.nookstead.mobile.browser.StreamDetector.extractShareUrl(text).orEmpty()
 
     fun addCapturedStreams(items: List<org.json.JSONObject>): Int {
         val channels = items.mapNotNull { NooksteadJson.channelFromCapture(it) }
         if (channels.isEmpty()) return 0
         scope.launch {
-            updateLibrary { lib ->
-                var next = lib
-                for (channel in channels) next = MergeEngine.upsert(next, channel)
-                next
-            }
+            updateLibrary { lib -> MergeEngine.upsertMany(lib, channels) }
         }
         return channels.size
     }
@@ -477,6 +521,11 @@ class NooksteadAppState(context: Context) {
      * the library on this device.
      */
     fun resetConnection() {
+        // Invalidate and cancel any in-flight or scheduled automatic sync so it
+        // cannot resurrect the old pairing or overwrite the library afterwards.
+        connectionGeneration.incrementAndGet()
+        autoSyncJob?.cancel()
+        autoSyncJob = null
         pairingStore.clear()
         cloudStore.clearSession()
         pairing = null
@@ -491,6 +540,9 @@ class NooksteadAppState(context: Context) {
      */
     suspend fun joinConnection(join: JoinPayload): MergeStats? {
         val connection = join.toPairedDesktop(Schema.nowIso())
+        connectionGeneration.incrementAndGet()
+        autoSyncJob?.cancel()
+        autoSyncJob = null
         withContext(Dispatchers.IO) {
             pairingStore.save(connection)
         }
@@ -530,6 +582,9 @@ class NooksteadAppState(context: Context) {
     }
 
     fun signOutCloud() {
+        connectionGeneration.incrementAndGet()
+        autoSyncJob?.cancel()
+        autoSyncJob = null
         cloudStore.clearSession()
         cloudSession = null
     }
@@ -544,8 +599,11 @@ class NooksteadAppState(context: Context) {
         var session = cloudSession
             ?: throw IllegalStateException("Not signed in to cloud sync")
         val config = cloudConfig
+        val generation = connectionGeneration.get()
         if (session.isExpired()) {
-            session = withContext(Dispatchers.IO) { cloudClient.refresh(config, session) }
+            val refreshed = withContext(Dispatchers.IO) { cloudClient.refresh(config, session) }
+            if (generation != connectionGeneration.get()) return null
+            session = refreshed
             withContext(Dispatchers.IO) { cloudStore.saveSession(session) }
             cloudSession = session
         }
@@ -554,19 +612,27 @@ class NooksteadAppState(context: Context) {
             withContext(Dispatchers.IO) { cloudEngine.sync(config, session, local, deviceName) }
         } catch (e: CloudException) {
             if (e.status != 401) throw e
-            session = withContext(Dispatchers.IO) { cloudClient.refresh(config, session) }
+            val refreshed = withContext(Dispatchers.IO) { cloudClient.refresh(config, session) }
+            if (generation != connectionGeneration.get()) return null
+            session = refreshed
             withContext(Dispatchers.IO) { cloudStore.saveSession(session) }
             cloudSession = session
             withContext(Dispatchers.IO) { cloudEngine.sync(config, session, local, deviceName) }
         }
-        val synced = keepLocalHealth(result.library)
-        withContext(Dispatchers.IO) {
-            libraryStore.save(synced)
+        if (generation != connectionGeneration.get()) return null
+        val stats = libraryMutex.withLock {
+            val current = library
+            val synced = withContext(Dispatchers.Default) { keepLocalHealth(result.library, current) }
+            if (generation == connectionGeneration.get()) {
+                withContext(Dispatchers.IO) { libraryStore.save(synced) }
+                library = synced
+            }
+            result.stats
         }
-        library = synced
+        if (generation != connectionGeneration.get()) return null
         lastSyncedAt = Schema.nowIso()
         prefs.edit().putString(KEY_LAST_SYNC, lastSyncedAt).apply()
-        return result.stats
+        return stats
     }
 
     private companion object {

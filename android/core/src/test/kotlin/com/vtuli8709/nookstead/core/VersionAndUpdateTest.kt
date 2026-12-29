@@ -75,6 +75,29 @@ class VersionAndUpdateTest {
     }
 
     @Test
+    fun anAbsoluteApkUrlIsDownloadedVerbatim() {
+        val apkBytes = ByteArray(512) { (it % 127).toByte() }
+        serve { exchange ->
+            if (exchange.requestURI.path.endsWith("android.json")) {
+                val body = """{"version":"0.2.4","apk":"${baseUrl()}/assets/app.apk"}""".toByteArray()
+                exchange.sendResponseHeaders(200, body.size.toLong())
+                exchange.responseBody.use { it.write(body) }
+            } else {
+                exchange.sendResponseHeaders(200, apkBytes.size.toLong())
+                exchange.responseBody.use { it.write(apkBytes) }
+            }
+        }
+        val dir = Files.createTempDirectory("nookstead-update-abs").toFile()
+        val client = UpdateClient()
+        val manifest = client.fetchManifest(baseUrl())
+        val file = client.downloadApk(baseUrl(), manifest, dir)
+        assertEquals("app.apk", file.name)
+        assertTrue(file.readBytes().contentEquals(apkBytes))
+        file.delete()
+        dir.delete()
+    }
+
+    @Test
     fun aMissingFeedIsAnError() {
         serve { exchange ->
             exchange.sendResponseHeaders(404, -1)

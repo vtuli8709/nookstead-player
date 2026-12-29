@@ -32,7 +32,15 @@ class UpdateClient(
         val target = File(destinationDir, name)
         destinationDir.mkdirs()
 
-        val connection = URL("$base/" + manifest.apk.trimStart('/')).openConnection() as HttpURLConnection
+        // The feed may name the APK either relative to the feed folder or as
+        // an absolute URL (GitHub release assets are absolute).
+        val apkRef = manifest.apk.trim()
+        val apkUrl = if (apkRef.startsWith("http://", true) || apkRef.startsWith("https://", true)) {
+            apkRef
+        } else {
+            "$base/" + apkRef.trimStart('/')
+        }
+        val connection = URL(apkUrl).openConnection() as HttpURLConnection
         try {
             connection.connectTimeout = connectTimeoutMs
             connection.readTimeout = readTimeoutMs

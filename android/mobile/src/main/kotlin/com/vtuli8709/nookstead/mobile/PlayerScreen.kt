@@ -103,6 +103,7 @@ fun PlayerScreen(
     }
     var error by remember { mutableStateOf<String?>(null) }
     var buffering by remember { mutableStateOf(true) }
+    var slow by remember { mutableStateOf(false) }
     var playing by remember { mutableStateOf(true) }
     var controlsVisible by remember { mutableStateOf(true) }
     var controlsTick by remember { mutableStateOf(0) }
@@ -123,15 +124,35 @@ fun PlayerScreen(
         }
     }
 
+    fun retryPlayback() {
+        // Clear the previous error state too; otherwise the error screen stays
+        // on top of a retried stream that is actually loading again.
+        error = null
+        buffering = true
+        slow = false
+        player.playWhenReady = true
+        try {
+            player.stop()
+            player.prepare()
+        } catch (_: Throwable) {
+            error = "Could not restart playback. Close and open the channel again."
+        }
+    }
+
     DisposableEffect(Unit) {
         playerView.player = player
         player.addListener(object : Player.Listener {
             override fun onPlayerError(e: PlaybackException) {
+                buffering = false
                 error = friendlyPlaybackError(e)
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 buffering = playbackState == Player.STATE_BUFFERING
+                if (playbackState == Player.STATE_READY) {
+                    error = null
+                    slow = false
+                }
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -141,6 +162,15 @@ fun PlayerScreen(
         onDispose {
             playerView.player = null
             player.release()
+        }
+    }
+
+    // Leaving the player must always undo the lock's orientation and
+    // keep-screen-on flags, even when the user closes the player while locked.
+    DisposableEffect(Unit) {
+        onDispose {
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
 
@@ -155,6 +185,10 @@ fun PlayerScreen(
     LaunchedEffect(channel.id, channel.url) {
         error = null
         buffering = true
+        slow = false
+        // After ON_PAUSE paused playback, switching channels must resume; the
+        // old source's playWhenReady=false lingered and left the new one frozen.
+        player.playWhenReady = true
         android.util.Log.i("NooksteadPlayer", "loading " + channel.id + " " + displayTitle(channel))
         val headers = buildMap {
             if (channel.referer.isNotEmpty()) put("Referer", channel.referer)
@@ -173,6 +207,16 @@ fun PlayerScreen(
         }
         player.setMediaSource(source)
         player.prepare()
+    }
+
+    // A stream that never starts should say so and offer Retry instead of
+    // spinning forever with no way out.
+    LaunchedEffect(buffering, error, channel.id) {
+        slow = false
+        if (buffering && error == null) {
+            delay(12_000)
+            if (buffering && error == null) slow = true
+        }
     }
 
     // Controls fade away after a few seconds of playback; any press restarts
@@ -222,9 +266,8 @@ fun PlayerScreen(
             ) {
                 Text(message, style = MaterialTheme.typography.bodyLarge, color = Color.White)
                 Spacer(Modifier.height(16.dp))
-                Row {
-                    Button(onClick = { player.stop(); player.prepare() }) { Text("Retry") }
-                    Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { retryPlayback() }) { Text("Retry") }
                     Button(onClick = {
                         player.stop()
                         onClose()
@@ -240,7 +283,21 @@ fun PlayerScreen(
             ) {
                 CircularProgressIndicator(color = Color.White)
                 Spacer(Modifier.height(12.dp))
-                Text("Loading…", style = MaterialTheme.typography.bodyMedium, color = Color.White)
+                Text(
+                    if (slow) "Still loading…" else "Loading…",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Color.White
+                )
+                if (slow) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "The stream is slow or blocked. Check the connection or retry.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.LightGray
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Button(onClick = { retryPlayback() }) { Text("Retry") }
+                }
             }
         }
 

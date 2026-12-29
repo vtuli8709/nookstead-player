@@ -1,0 +1,7 @@
+0.2.4
+- Stability release: fixed sync/library freezes and races, faster bulk channel checks and edits.
+- Browser: tabs load lazily, inactive tabs pause, repeated stream reports are deduplicated, private tabs no longer wipe normal cookies, and a crashed page renderer can be reloaded instead of closing the app.
+- Player: Retry now works from the error screen, channel switches resume playback reliably, lock state is restored on exit, and slow streams show a retry prompt.
+- Safety: expired channels are hidden but never auto-deleted; joining a connection asks for confirmation; health results stay on-device and are excluded from sync/export.
+- Fixed Android 15 foreground-service timeout crashes and non-ASCII sync payload handling.
+- Bug fixes and stability improvements.

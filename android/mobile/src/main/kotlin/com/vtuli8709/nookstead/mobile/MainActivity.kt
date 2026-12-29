@@ -18,9 +18,14 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 
+/** A link delivered to the activity; [id] makes repeated identical shares distinct. */
+data class IncomingLink(val text: String, val id: Long)
+
 class MainActivity : ComponentActivity() {
-    // A nookstead:// link (from a QR scan or a browser) delivered to the app.
-    private var incoming by mutableStateOf<String?>(null)
+    // A nookstead:// link or shared text delivered to the app. The id changes
+    // on every intent so sharing the same link twice still triggers handling.
+    private var incoming by mutableStateOf<IncomingLink?>(null)
+    private var incomingCounter = 0L
 
     /** True while a video is on screen; pressing Home then shrinks it to PiP. */
     var pipWanted = false
@@ -48,7 +53,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         applyImmersive()
-        incoming = readIncoming(intent)
+        incoming = readIncoming(intent)?.let { IncomingLink(it, ++incomingCounter) }
         setContent {
             NooksteadApp(incoming)
         }
@@ -78,7 +83,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        incoming = readIncoming(intent)
+        incoming = readIncoming(intent)?.let { IncomingLink(it, ++incomingCounter) }
     }
 
     private fun readIncoming(intent: Intent?): String? {

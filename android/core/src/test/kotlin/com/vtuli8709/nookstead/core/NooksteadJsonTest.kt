@@ -166,6 +166,18 @@ class NooksteadJsonTest {
     }
 
     @Test
+    fun syncPayloadsAndExportsOmitDeviceLocalHealthWhileDiskKeepsIt() {
+        val library = MergeEngine.migrate(listOf(channel))
+        val payload = NooksteadJson.libraryPayload(library)
+        val exported = NooksteadJson.exportJson(library, DeviceInfo(name = "TEST"))
+        val disk = NooksteadJson.toDiskJson(library)
+
+        assertFalse(payload.getJSONArray("channels").getJSONObject(0).has("health"))
+        assertFalse(exported.getJSONArray("channels").getJSONObject(0).has("health"))
+        assertTrue(disk.getJSONArray("streams").getJSONObject(0).has("health"))
+    }
+
+    @Test
     fun statsParseWithSensibleDefaults() {
         val stats = NooksteadJson.statsFromJson(JSONObject("""{"added":3,"updated":2,"total":10}"""))
         assertEquals(3, stats.added)

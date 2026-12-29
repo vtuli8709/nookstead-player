@@ -58,17 +58,13 @@ object ChannelExpiry {
         nowMillis: Long = System.currentTimeMillis()
     ): PruneResult {
         if (states.isEmpty()) return PruneResult(library, 0)
-        var next = library
-        var removed = 0
-        for (channel in library.channels) {
-            if (channel.deletedAt != null) continue
-            val state = channel.health?.state ?: continue
-            if (state in states) {
-                next = MergeEngine.remove(next, channel.id, nowMillis)
-                removed += 1
-            }
-        }
-        return PruneResult(next, removed)
+        val ids = library.channels.filter { channel ->
+            channel.deletedAt == null && channel.health?.state in states
+        }.map { it.id }
+        if (ids.isEmpty()) return PruneResult(library, 0)
+        // One migrate + finalize instead of one per channel (was O(n^2)).
+        val next = MergeEngine.removeMany(library, ids, nowMillis)
+        return PruneResult(next, ids.size)
     }
 
     /** Tombstones channels that have stayed expired for [days] days. */
@@ -78,19 +74,14 @@ object ChannelExpiry {
         days: Int = RETENTION_DAYS
     ): PruneResult {
         val cutoff = nowMillis - days * 24L * 60L * 60L * 1000L
-        var next = library
-        var removed = 0
-        for (channel in library.channels) {
-            if (channel.deletedAt != null) continue
-            if (!isExpired(channel)) continue
+        val ids = library.channels.filter { channel ->
+            if (channel.deletedAt != null || !isExpired(channel)) return@filter false
             // Only a tracked first-expired time counts: a legacy "down"
             // status must not delete a channel the moment this runs.
-            val since = Schema.parseMillis(channel.health?.expiredSince) ?: continue
-            if (since <= cutoff) {
-                next = MergeEngine.remove(next, channel.id, nowMillis)
-                removed += 1
-            }
-        }
-        return PruneResult(next, removed)
+            val since = Schema.parseMillis(channel.health?.expiredSince) ?: return@filter false
+            since <= cutoff
+        }.map { it.id }
+        if (ids.isEmpty()) return PruneResult(library, 0)
+        return PruneResult(MergeEngine.removeMany(library, ids, nowMillis), ids.size)
     }
 }
