@@ -16,6 +16,14 @@ activity on your devices.
   capture**; stored under the desktop app's user-data folder until you press
   **Clear capture login**.
 - **Downloaded updates:** saved in the app cache until installed or cleared.
+- **Browser tabs (phone):** private tabs are not written to history, the tab
+  restore list or the last-page preference. While a private tab is in front,
+  WebView cookies are rejected globally and other tab WebViews are unloaded;
+  the private page itself is destroyed before cookies are re-enabled, so no
+  page keeps running in the background. Downloads started from a private tab
+  never read or send the shared cookie jar. Other site storage (localStorage,
+  IndexedDB, cache) uses the shared WebView profile and is removed only by
+  **Clear browsing data**.
 
 Uninstalling an app or clearing its data removes this local information.
 

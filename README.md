@@ -11,17 +11,23 @@ ads, and no vendor account.
 
 ## Download
 
-Get the latest files from [Releases](https://github.com/vtuli8709/nookstead-player/releases/latest). All Android
-artifacts are signed release builds (same signing key for future updates).
+Get the latest files from [Releases](https://github.com/vtuli8709/nookstead-player/releases/latest).
+
+> **Android signing status:** the phone APKs published as 0.2.3 and 0.2.4
+> (`nookstead-player-0.2.4.apk` and its `android.json` feed) are debug-signed
+> **testing builds**, not durable release builds. Source 0.2.5 and later
+> requires a non-debuggable build signed with the durable release key; see
+> [`android/RELEASE_SIGNING.md`](android/RELEASE_SIGNING.md) for the signing
+> and one-time migration plan. Do not treat the 0.2.4 feed as an in-place
+> updatable release channel.
 
 | App | File | Version |
 |---|---|---|
 | Windows x64 desktop | `Nookstead-Player-1.0.4-Setup-x64.exe` | 1.0.4 |
-| Android phone | `Nookstead-Player-0.2.2-android.apk` | 0.2.2 (versionCode 4) |
-| Android phone (Play bundle) | `Nookstead-Player-0.2.2-android.aab` | 0.2.2 |
+| Android phone (testing build) | `nookstead-player-0.2.4.apk` | 0.2.4 (versionCode 6, debug-signed) |
+| Android phone (signed release) | pending 0.2.5 signing key | — |
 | Fire TV / Android TV | `Nookstead-Player-0.1.0-firetv.apk` | 0.1.0 (versionCode 1) |
-| Fire TV (bundle) | `Nookstead-Player-0.1.0-firetv.aab` | 0.1.0 |
-| Phone update feed | `android.json` | 0.2.2 |
+| Phone update feed | `android.json` | 0.2.4 (testing build) |
 | Desktop update feed | `latest.yml` | 1.0.4 |
 
 `SHA256SUMS.txt` contains the SHA-256 checksum of every asset. Verify with

@@ -15,7 +15,6 @@ import com.vtuli8709.nookstead.core.json.NooksteadJson
 import com.vtuli8709.nookstead.core.merge.MergeEngine
 import com.vtuli8709.nookstead.core.model.DeviceInfo
 import com.vtuli8709.nookstead.core.model.Channel
-import com.vtuli8709.nookstead.core.model.Health
 import com.vtuli8709.nookstead.core.model.Library
 import com.vtuli8709.nookstead.core.model.MergeStats
 import com.vtuli8709.nookstead.core.storage.DeviceNames
@@ -47,7 +46,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicInteger
 
-const val APP_VERSION = "0.2.4"
+const val APP_VERSION = "0.2.5"
 
 /** App state shared by the phone composables. */
 class NooksteadAppState(context: Context) {
@@ -115,7 +114,7 @@ class NooksteadAppState(context: Context) {
         val merged = libraryMutex.withLock {
             val current = library
             val next = withContext(Dispatchers.Default) {
-                keepLocalHealth(MergeEngine.mergeLibraries(current, result.library).library, current)
+                preserveLocalHealth(reconcileSyncResult(current, result.library), current)
             }
             withContext(Dispatchers.IO) {
                 pairingStore.save(connection)
@@ -158,7 +157,7 @@ class NooksteadAppState(context: Context) {
         val stats = libraryMutex.withLock {
             val current = library
             val merged = withContext(Dispatchers.Default) {
-                keepLocalHealth(MergeEngine.mergeLibraries(current, result.library).library, current)
+                preserveLocalHealth(reconcileSyncResult(current, result.library), current)
             }
             if (generation == connectionGeneration.get()) {
                 withContext(Dispatchers.IO) { libraryStore.save(merged) }
@@ -170,19 +169,6 @@ class NooksteadAppState(context: Context) {
         lastSyncedAt = Schema.nowIso()
         prefs.edit().putString(KEY_LAST_SYNC, lastSyncedAt).apply()
         stats
-    }
-
-    /**
-     * Health is device-local, so a merge must not roll back the check results
-     * that arrived while the sync's network round trip was in flight.
-     */
-    private fun keepLocalHealth(merged: Library, local: Library): Library {
-        val byId = HashMap<String, Health?>(local.channels.size * 2)
-        for (channel in local.channels) {
-            val health = channel.health ?: continue
-            byId[channel.id] = health
-        }
-        return MergeEngine.setHealthBatch(merged, byId)
     }
 
     /**
@@ -621,8 +607,13 @@ class NooksteadAppState(context: Context) {
         }
         if (generation != connectionGeneration.get()) return null
         val stats = libraryMutex.withLock {
+            // Same as the LAN path: fold the finished round trip into the
+            // library as it stands now instead of replacing it, so edits,
+            // adds and deletes made during the request are not undone.
             val current = library
-            val synced = withContext(Dispatchers.Default) { keepLocalHealth(result.library, current) }
+            val synced = withContext(Dispatchers.Default) {
+                preserveLocalHealth(reconcileSyncResult(current, result.library), current)
+            }
             if (generation == connectionGeneration.get()) {
                 withContext(Dispatchers.IO) { libraryStore.save(synced) }
                 library = synced

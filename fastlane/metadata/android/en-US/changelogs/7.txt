@@ -1,0 +1,5 @@
+0.2.5
+- Cloud sync now merges the round-trip result into the current library, so edits, additions and deletions made during a sync are kept (same as LAN sync).
+- Private tabs: downloads never read or send shared cookies, a private page is unloaded and its WebView destroyed before shared cookies are re-enabled, and switching to a private tab unloads all background pages.
+- Link actions remember the privacy state of the tab they were opened from.
+- Added mobile unit tests for sync reconciliation and private-tab cookie/isolation rules.

@@ -9,8 +9,24 @@ val keystorePropsFile = rootProject.file("keystore.properties")
 val keystoreProps = Properties().apply {
     if (keystorePropsFile.exists()) keystorePropsFile.inputStream().use { load(it) }
 }
-val hasReleaseKeystore = keystorePropsFile.exists() &&
-    !keystoreProps.getProperty("storeFile").isNullOrBlank()
+val releaseStorePath = keystoreProps.getProperty("storeFile")?.trim().orEmpty()
+val releaseKeystoreFile = releaseStorePath.takeIf { it.isNotEmpty() }?.let { rootProject.file(it) }
+val hasReleaseKeystore = releaseKeystoreFile?.isFile == true
+if (keystorePropsFile.exists()) {
+    val missing = buildList {
+        if (releaseStorePath.isEmpty()) {
+            add("storeFile")
+        } else if (!hasReleaseKeystore) {
+            add("storeFile (file not found: $releaseStorePath)")
+        }
+        if (keystoreProps.getProperty("storePassword").isNullOrBlank()) add("storePassword")
+        if (keystoreProps.getProperty("keyAlias").isNullOrBlank()) add("keyAlias")
+        if (keystoreProps.getProperty("keyPassword").isNullOrBlank()) add("keyPassword")
+    }
+    if (missing.isNotEmpty()) {
+        throw GradleException("android/keystore.properties is incomplete: missing ${missing.joinToString()}")
+    }
+}
 
 android {
     namespace = "com.vtuli8709.nookstead.tv"
@@ -42,6 +58,9 @@ android {
     buildTypes {
         release {
             if (hasReleaseKeystore) signingConfig = signingConfigs.getByName("release")
+            // Public builds must never be debuggable.
+            isDebuggable = false
+            isJniDebuggable = false
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -72,4 +91,18 @@ dependencies {
     implementation(libs.androidx.media3.exoplayer.dash)
     implementation(libs.androidx.media3.ui)
     implementation(libs.zxing.core)
+}
+
+// Refuse to produce an unsigned/debug release artifact by accident (see
+// RELEASE_SIGNING.md). Debug builds are unaffected.
+tasks.matching { it.name == "assembleRelease" || it.name == "bundleRelease" }.configureEach {
+    doFirst {
+        if (!hasReleaseKeystore) {
+            throw GradleException(
+                "Release signing is not configured. Create android/keystore.properties " +
+                    "with storeFile/storePassword/keyAlias/keyPassword (see RELEASE_SIGNING.md). " +
+                    "Use :tv:assembleDebug for local testing builds."
+            )
+        }
+    }
 }

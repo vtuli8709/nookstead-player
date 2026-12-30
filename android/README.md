@@ -4,13 +4,18 @@ Kotlin project for the Android phone (`:mobile`) and Fire TV (`:tv`) apps,
 sharing a `:core` module that mirrors the desktop library schema and merge
 rules.
 
-Current state (0.2.2 phone / 0.1.0 Fire TV): LAN pairing and sync (6-digit
+Current source (0.2.5 phone / 0.1.0 Fire TV): LAN pairing and sync (6-digit
 code or QR), optional cloud sync (Supabase, off by default), JSON file
-export/import, channel editing, live/expired/restricted health handling,
-7-day auto-tombstone of continuously expired channels, delete expired /
-delete restricted actions, and Media3 (ExoPlayer) playback. `:core` has 114
-unit tests covering schema, merge engine, M3U, expiry, storage, sync and
-updates. Both apps have been verified on real devices.
+export/import, channel editing, live/expired/restricted health handling
+(expired channels are hidden, deletion is explicit), an in-app capture browser
+with tabs and stream detection, and Media3 (ExoPlayer) playback. `:core` and
+`:mobile` have unit tests covering schema, merge engine, M3U, expiry, storage,
+sync, updates, sync reconciliation and browser privacy rules. Both apps have
+been verified on real devices.
+
+> **Signing status:** published mobile 0.2.3 / 0.2.4 APKs are debug testing
+> builds. See [`RELEASE_SIGNING.md`](RELEASE_SIGNING.md) for the release-key
+> and migration plan; 0.2.5 release builds require a configured release key.
 
 ## Toolchain (verified on this machine, 2026-12-12)
 
@@ -36,14 +41,14 @@ without core-library desugaring.
 ## Build
 
 ```bash
-./gradlew :core:testDebugUnitTest      # 114 unit tests
+./gradlew :core:testDebugUnitTest :mobile:testDebugUnitTest   # unit tests
 ./gradlew :core:assembleRelease        # library AAR
-./gradlew :tv:assembleDebug            # TV debug APK
-./gradlew :tv:assembleRelease          # TV release APK
-./gradlew :tv:bundleRelease            # TV release AAB (Appstore/Play)
-./gradlew :mobile:assembleDebug        # phone debug APK
-./gradlew :mobile:assembleRelease      # phone release APK
-./gradlew :mobile:bundleRelease        # phone release AAB (Play)
+./gradlew :tv:assembleDebug            # TV debug APK (local testing only)
+./gradlew :tv:assembleRelease          # TV release APK (needs release key)
+./gradlew :tv:bundleRelease            # TV release AAB (needs release key)
+./gradlew :mobile:assembleDebug        # phone debug APK (local testing only)
+./gradlew :mobile:assembleRelease      # phone release APK (needs release key)
+./gradlew :mobile:bundleRelease        # phone release AAB (needs release key)
 ./gradlew :mobile:lintDebug            # phone lint
 ```
 
@@ -51,20 +56,25 @@ without core-library desugaring.
 
 ### Release signing
 
-Create `keystore.properties` in the project root (ignored by git, never
-commit it):
+Public APKs must be **non-debuggable and signed with the durable release key**.
+Create `android/keystore.properties` (ignored by git, never commit it):
 
 ```properties
 storeFile=C:/Users/<you>/.nookstead/nookstead-release.keystore
 storePassword=<store password>
-keyAlias=nookstead
+keyAlias=<alias>
 keyPassword=<key password>
+# Optional: pin the signing certificate checked by release-mobile.ps1
+certSha256=<64 hex chars, no colons>
 ```
 
-When the file exists, `:mobile` and `:tv` sign their release variants with
-that keystore. Without it, release builds are produced unsigned. Back up the
-keystore and passwords offline: future updates must be signed with the same
-key or Android will refuse to install them.
+When the file is missing or incomplete, `:mobile:assembleRelease` /
+`:tv:assembleRelease` and `bundleRelease` fail instead of producing an unsigned
+or debug artifact. Use `assembleDebug` for local test installs and
+`android/release-mobile.ps1` to build, verify and stage a signed release.
+Back up the keystore and passwords offline: future updates must be signed with
+the same key or Android will refuse to install them. See
+[`RELEASE_SIGNING.md`](RELEASE_SIGNING.md) for the key/migration plan.
 
 ## Update feed
 

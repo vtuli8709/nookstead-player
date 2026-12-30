@@ -112,6 +112,9 @@ object BrowserAds {
 }
 
 /** Per-page capture state shared between WebView callbacks and Compose. */
+/** Long-pressed link plus the privacy state of the tab it was pressed in. */
+private data class LinkPrompt(val url: String, val privateTab: Boolean)
+
 private class BrowserHolder {
     @Volatile var pageUrl: String = ""
     @Volatile var pageTitle: String = ""
@@ -235,7 +238,7 @@ fun BrowserScreen(
     var findQuery by remember { mutableStateOf("") }
     var findTotal by remember { mutableStateOf(0) }
     var findActive by remember { mutableStateOf(0) }
-    var linkDialog by remember { mutableStateOf<String?>(null) }
+    var linkDialog by remember { mutableStateOf<LinkPrompt?>(null) }
     val findFocus = remember { FocusRequester() }
     val tabStripScroll = rememberScrollState()
 
@@ -429,14 +432,25 @@ fun BrowserScreen(
         }
     }
 
-    fun startDownload(url: String, userAgent: String?, contentDisposition: String?, mimetype: String?, referer: String) {
+    fun startDownload(
+        url: String,
+        userAgent: String?,
+        contentDisposition: String?,
+        mimetype: String?,
+        referer: String,
+        privateTab: Boolean
+    ) {
         try {
             var filename = URLUtil.guessFileName(url, contentDisposition, mimetype)
             filename = filename.replace('/', '_').replace('\\', '_').trim().ifEmpty { "download" }
             val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
             val request = DownloadManager.Request(Uri.parse(url))
-            val cookie = CookieManager.getInstance().getCookie(url)
-            if (!cookie.isNullOrEmpty()) request.addRequestHeader("Cookie", cookie)
+            // Private-tab downloads must never read or attach the shared
+            // cookie jar: that would tie the download to a normal login.
+            val cookie = BrowserPrivacy.cookieHeaderForDownload(privateTab) {
+                CookieManager.getInstance().getCookie(url)
+            }
+            if (cookie != null) request.addRequestHeader("Cookie", cookie)
             if (referer.isNotBlank()) request.addRequestHeader("Referer", referer)
             if (!userAgent.isNullOrEmpty()) request.addRequestHeader("User-Agent", userAgent)
             if (!mimetype.isNullOrEmpty()) request.setMimeType(mimetype)
@@ -504,9 +518,25 @@ fun BrowserScreen(
     fun createTab(private: Boolean): BrowserTab =
         BrowserTab(id = nextTabId[0]++, private = private, holder = BrowserHolder())
 
+    /**
+     * Cookies are accepted only while a normal tab is in front. The global
+     * switch is only flipped after any WebView that could outlive it has been
+     * parked (destroyed) - see the isolation rules in [BrowserPrivacy].
+     */
+    fun setCookieMode(privateActive: Boolean) {
+        try {
+            val cm = CookieManager.getInstance()
+            cm.setAcceptCookie(BrowserPrivacy.cookiesAllowed(privateActive))
+            cm.flush()
+        } catch (_: Throwable) {
+        }
+    }
+
     /** Creates this tab's WebView on first use; restored/background tabs stay lazy. */
     fun ensureWebView(tab: BrowserTab): WebView {
         tab.webView?.let { return it }
+        // A private WebView must never be created while shared cookies are enabled.
+        if (tab.private) setCookieMode(true)
         val wv = WebView(context)
         tab.webView = wv
         wv.apply {
@@ -560,7 +590,7 @@ fun BrowserScreen(
                     WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE,
                     WebView.HitTestResult.IMAGE_TYPE -> {
                         if (StreamDetector.isHttp(extra)) {
-                            linkDialog = extra
+                            linkDialog = LinkPrompt(extra, tab.private)
                             true
                         } else {
                             false
@@ -788,7 +818,9 @@ fun BrowserScreen(
                         }
                     }
                 } else if (StreamDetector.isHttp(url)) {
-                    main.post { startDownload(url, userAgent, contentDisposition, ct, tab.holder.pageUrl) }
+                    main.post {
+                        startDownload(url, userAgent, contentDisposition, ct, tab.holder.pageUrl, tab.private)
+                    }
                 } else {
                     main.post { message = "Download links aren't supported here" }
                 }
@@ -807,6 +839,29 @@ fun BrowserScreen(
             (wv.parent as? ViewGroup)?.removeView(wv)
             wv.destroy()
         } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * Unloads a background tab's WebView but keeps its URL, back stack excluded,
+     * so it reloads when shown again. Used for private-tab isolation: onPause()
+     * does not stop page JavaScript, and WebView has one shared cookie profile,
+     * so WebViews that could run while cookies are re-enabled must be destroyed.
+     */
+    fun parkTab(tab: BrowserTab) {
+        if (tab.webView == null) return
+        val url = tab.currentUrl.ifBlank { tab.holder.pageUrl }
+        destroyTab(tab)
+        tab.holder.resetCapture()
+        tab.candidates = emptyList()
+        tab.loading = false
+        tab.progress = 0
+        tab.error = null
+        tab.canGoBack = false
+        tab.canGoForward = false
+        if (!tab.atHome && url.isNotBlank()) {
+            tab.currentUrl = url
+            tab.pendingUrl = url
         }
     }
 
@@ -837,24 +892,11 @@ fun BrowserScreen(
         }
     }
 
-    /**
-     * Private tabs run with cookies rejected globally *while they are the
-     * active tab*. Background tabs are paused and do not load, so this keeps
-     * private browsing cookie-free without ever wiping the normal cookie jar
-     * when a private tab closes.
-     */
-    fun setCookieMode(privateActive: Boolean) {
-        try {
-            val cm = CookieManager.getInstance()
-            cm.setAcceptCookie(!privateActive)
-            cm.flush()
-        } catch (_: Throwable) {
-        }
-    }
-
     fun activate(next: BrowserTab) {
         closeFind()
         focusManager.clearFocus()
+        // A link menu belongs to the tab it was opened from.
+        linkDialog = null
         activeTabId = next.id
         addressFocused = false
         val u = if (next.atHome) "" else next.currentUrl
@@ -865,17 +907,33 @@ fun BrowserScreen(
             urlChanged.value(u)
             if (u.isNotBlank()) BrowserStore.setLastUrl(context, u)
         }
-        // Pause every inactive tab so its timers/animation do not burn CPU,
-        // then lazily load and resume the one coming to the front.
-        tabs.forEach { other ->
-            if (other.id != next.id) {
-                try {
-                    other.webView?.onPause()
-                } catch (_: Throwable) {
+        if (next.private) {
+            // Private tab in front: destroy every other WebView (normal and
+            // private) *before* cookies are globally rejected, so no background
+            // page can keep running once the mode flips. Background normal tabs
+            // reload from their saved URL when the user returns to them.
+            tabs.forEach { other ->
+                if (other.id != next.id) parkTab(other)
+            }
+            setCookieMode(true)
+        } else {
+            tabs.forEach { other ->
+                if (other.id == next.id) return@forEach
+                if (BrowserPrivacy.mustParkInactiveWebView(other.private, next.private)) {
+                    // Destroy the private WebView *before* cookies are enabled
+                    // again, so the private page cannot resume with the shared jar.
+                    parkTab(other)
+                } else {
+                    // Normal background tabs keep their state; pause rendering
+                    // so they do not burn CPU while hidden.
+                    try {
+                        other.webView?.onPause()
+                    } catch (_: Throwable) {
+                    }
                 }
             }
+            setCookieMode(false)
         }
-        setCookieMode(next.private)
         ensureLoaded(next)
         try {
             next.webView?.onResume()
@@ -1794,12 +1852,13 @@ fun BrowserScreen(
         )
     }
 
-    linkDialog?.let { link ->
+    linkDialog?.let { prompt ->
+        val link = prompt.url
         val linkType = StreamDetector.classify(link, "")
         val linkPlayable = StreamDetector.isPlayable(linkType)
         AlertDialog(
             onDismissRequest = { linkDialog = null },
-            title = { Text("Link") },
+            title = { Text(if (prompt.privateTab) "Link (private tab)" else "Link") },
             text = {
                 Column {
                     Text(
@@ -1844,12 +1903,15 @@ fun BrowserScreen(
                         if (linkPlayable) {
                             playDirect(link, linkType)
                         } else {
+                            // Use the privacy state of the tab the link came from,
+                            // not whichever tab happens to be visible now.
                             startDownload(
                                 link,
                                 null,
                                 null,
                                 null,
-                                currentTab()?.holder?.pageUrl.orEmpty()
+                                "",
+                                prompt.privateTab
                             )
                         }
                     }
@@ -2002,7 +2064,8 @@ private fun BrowserHomePane(
                 ) {
                     Text(
                         "This private tab doesn't save pages to history, the tab restore list or the last-page pref. " +
-                            "Cookies are rejected while a private tab is in front, so the normal cookie jar is never touched or wiped. " +
+                            "Cookies are rejected while a private tab is in front, its page is unloaded when you switch away, " +
+                            "and downloads from it never send cookies. The normal cookie jar is never touched or wiped. " +
                             "Other site storage is shared with normal tabs; use Clear browsing data to remove it.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onTertiaryContainer,
