@@ -2,15 +2,31 @@
 
 Status: 2026-12-29
 
-- The published mobile **0.2.3 / 0.2.4** APKs are debug builds
-  (`CN=Android Debug`, `android:debuggable=true`). Keep them as **testing
-  builds only**; they must not be treated as a durable public channel.
-- `~/.nookstead/nookstead-release.keystore` exists on this machine (the older
-  release certificate), but its passwords and alias are not available in the
-  repository or environment. Do not guess or brute-force the passwords.
+- **0.2.5 is the first durable release-signed phone build** (non-debuggable).
+  It uses a new key created for this purpose:
+  - Keystore: `~/.nookstead/nookstead-release-0.2.5.keystore` (PKCS12, RSA 4096,
+    10000-day validity, alias `nookstead`)
+  - Certificate: `CN=Nookstead Player, OU=Mobile, O=Nookstead, L=Akron, ST=Ohio, C=US`
+  - SHA-256: `b53d71f3d0227f7f9d39bcb4c06acb386976884f3742ad4589a7c7d4256bbf82`
+  - On the build machine the passwords live only in the gitignored
+    `android/keystore.properties` and in
+    `~/.nookstead/nookstead-release-0.2.5-CREDENTIALS.txt`. Back both up
+    offline (password manager / encrypted copy). Never commit them.
+- The published mobile **0.2.3 / 0.2.4** APKs were debug builds
+  (`CN=Android Debug`, `android:debuggable=true`). They are testing builds
+  only. Because they are signed with a different certificate than 0.2.5,
+  they cannot update in place; section 3 applies to them.
+- `~/.nookstead/nookstead-release.keystore` (the older keystore) still exists
+  but its passwords and alias are unknown, so it is **not used**. Do not guess
+  or brute-force the passwords.
 - From 0.2.5 source onward, `:mobile:assembleRelease` / `:tv:assembleRelease`
   refuse to run unless a complete `android/keystore.properties` is present, and
   release builds force `isDebuggable = false`.
+
+**Decision for 0.2.5: Option B below was chosen and completed** - a new durable
+key was generated because the old keystore could not be opened and no
+release-signed installs were known to exist. Use the `nookstead-release-0.2.5`
+key for every later release.
 
 ## 1. Choose the signing key
 
@@ -95,9 +111,9 @@ Release checklist:
       matching SHA-256.
 - [ ] Test an in-app update from the previous **same-key** signed build.
 
-The current `mobile-v0.2.4` GitHub release and its `android.json` point at a
-debug testing build. Do not publish another debug APK; the first signed release
-supersedes it.
+The `mobile-v0.2.4` GitHub release and its `android.json` pointed at a debug
+testing build. The signed 0.2.5 release supersedes it as the latest phone
+release; do not publish another debug APK.
 
 ## 3. One-time migration for existing installs
 

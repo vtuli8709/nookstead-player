@@ -13,21 +13,21 @@ ads, and no vendor account.
 
 Get the latest files from [Releases](https://github.com/vtuli8709/nookstead-player/releases/latest).
 
-> **Android signing status:** the phone APKs published as 0.2.3 and 0.2.4
-> (`nookstead-player-0.2.4.apk` and its `android.json` feed) are debug-signed
-> **testing builds**, not durable release builds. Source 0.2.5 and later
-> requires a non-debuggable build signed with the durable release key; see
-> [`android/RELEASE_SIGNING.md`](android/RELEASE_SIGNING.md) for the signing
-> and one-time migration plan. Do not treat the 0.2.4 feed as an in-place
-> updatable release channel.
+> **Android 0.2.5 signing and migration:** 0.2.5 is the first non-debuggable
+> phone release, signed with a new durable Nookstead release key. The earlier
+> 0.2.3 and 0.2.4 phone APKs were debug-signed testing builds and use a
+> different certificate. If you have 0.2.3 or 0.2.4 installed, it cannot update
+> in place to 0.2.5: export your library, uninstall the old app, install
+> 0.2.5, then import your library and pair/sign in again. After 0.2.5, updates
+> are signed with the same durable key. See
+> [`android/RELEASE_SIGNING.md`](android/RELEASE_SIGNING.md).
 
 | App | File | Version |
 |---|---|---|
 | Windows x64 desktop | `Nookstead-Player-1.0.4-Setup-x64.exe` | 1.0.4 |
-| Android phone (testing build) | `nookstead-player-0.2.4.apk` | 0.2.4 (versionCode 6, debug-signed) |
-| Android phone (signed release) | pending 0.2.5 signing key | — |
+| Android phone (signed release) | `nookstead-player-0.2.5.apk` | 0.2.5 (versionCode 7) |
 | Fire TV / Android TV | `Nookstead-Player-0.1.0-firetv.apk` | 0.1.0 (versionCode 1) |
-| Phone update feed | `android.json` | 0.2.4 (testing build) |
+| Phone update feed | `android.json` | 0.2.5 |
 | Desktop update feed | `latest.yml` | 1.0.4 |
 
 `SHA256SUMS.txt` contains the SHA-256 checksum of every asset. Verify with

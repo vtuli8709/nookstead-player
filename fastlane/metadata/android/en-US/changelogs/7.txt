@@ -1,4 +1,6 @@
 0.2.5
+- First release-signed, non-debuggable phone build. It is signed with a new durable Nookstead release key (cert SHA-256 b53d71f3...56bbf82), not the debug key used for 0.2.3/0.2.4.
+- Existing 0.2.3/0.2.4 test installs cannot update in place because the signing key changed. Migrate once: export your library, uninstall the old app, install 0.2.5, then import the library and pair/sign in again.
 - Cloud sync now merges the round-trip result into the current library, so edits, additions and deletions made during a sync are kept (same as LAN sync).
 - Private tabs: downloads never read or send shared cookies, a private page is unloaded and its WebView destroyed before shared cookies are re-enabled, and switching to a private tab unloads all background pages.
 - Link actions remember the privacy state of the tab they were opened from.
