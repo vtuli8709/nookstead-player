@@ -33,8 +33,11 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,6 +51,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
@@ -58,13 +62,27 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.dash.DashMediaSource
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.PlayerView
+import com.vtuli8709.nookstead.core.health.StreamUrlExpiry
 import com.vtuli8709.nookstead.core.model.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+// Automatic recovery limits. A signed link is refreshed this many times per
+// playback attempt before the user sees an error with a manual Retry, and a
+// transient network error is retried this many times with a short backoff.
+private const val MAX_LINK_REFRESHES = 2
+private const val MAX_AUTO_RETRIES = 2
+// Refresh a signed link 40s before its expiry and allow up to 35s for the
+// source page to load its player and request a fresh manifest; the head-room
+// means a slow page still finishes before the old link stops working.
+private const val LINK_REFRESH_LEEWAY_MS = 40_000L
+private const val LINK_REFRESH_TIMEOUT_MS = 35_000L
 
 /**
  * Plays one channel with ExoPlayer. The player survives channel changes
@@ -80,6 +98,7 @@ fun PlayerScreen(
     onClose: () -> Unit,
     onNext: () -> Unit,
     onPrev: () -> Unit,
+    onRefreshUrl: (String, String) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -108,6 +127,36 @@ fun PlayerScreen(
     var controlsVisible by remember { mutableStateOf(true) }
     var controlsTick by remember { mutableStateOf(0) }
 
+    // Signed stream links (for example CricHD's ~10 minute tokens) expire even
+    // while a channel is playing. These states drive automatic recovery:
+    // re-open the channel's source page in an off-screen WebView, capture the
+    // fresh link for the same manifest, and swap it into the library in place.
+    val latestChannel by rememberUpdatedState(channel)
+    // These are plain remember (not keyed) so the long-lived ExoPlayer
+    // listener always sees the current values; they are reset explicitly
+    // whenever the channel id changes (not when its URL is refreshed).
+    var resolving by remember { mutableStateOf(false) }
+    var resolveGeneration by remember { mutableStateOf(0) }
+    var refreshAttempts by remember { mutableStateOf(0) }
+    var refreshBlocking by remember { mutableStateOf(false) }
+    var autoRetries by remember { mutableStateOf(0) }
+    var statusNote by remember { mutableStateOf<String?>(null) }
+    var preparedUrl by remember { mutableStateOf<String?>(null) }
+    var pendingError by remember { mutableStateOf<PlaybackException?>(null) }
+    var errorTick by remember { mutableStateOf(0) }
+    var recoveryChannelId by remember { mutableStateOf(channel.id) }
+    if (recoveryChannelId != channel.id) {
+        recoveryChannelId = channel.id
+        resolving = false
+        resolveGeneration = 0
+        refreshAttempts = 0
+        refreshBlocking = false
+        autoRetries = 0
+        statusNote = null
+        preparedUrl = null
+        pendingError = null
+    }
+
     val player = remember {
         ExoPlayer.Builder(context).build().apply {
             playWhenReady = true
@@ -124,12 +173,79 @@ fun PlayerScreen(
         }
     }
 
+    fun preparePlayback(target: Channel) {
+        preparedUrl = target.url
+        error = null
+        buffering = true
+        slow = false
+        statusNote = null
+        // After ON_PAUSE paused playback, switching channels must resume; the
+        // old source's playWhenReady=false lingered and left the new one frozen.
+        player.playWhenReady = true
+        android.util.Log.i("NooksteadPlayer", "loading " + target.id + " " + displayTitle(target))
+        val headers = buildMap {
+            if (target.referer.isNotEmpty()) put("Referer", target.referer)
+            if (target.origin.isNotEmpty()) put("Origin", target.origin)
+        }
+        val dataSource = DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+            .setUserAgent("Nookstead-Player-Mobile/$APP_VERSION")
+            .apply { if (headers.isNotEmpty()) setDefaultRequestProperties(headers) }
+
+        val item = MediaItem.fromUri(target.url)
+        val source = when (target.type.uppercase()) {
+            "HLS" -> HlsMediaSource.Factory(dataSource).createMediaSource(item)
+            "DASH" -> DashMediaSource.Factory(dataSource).createMediaSource(item)
+            else -> ProgressiveMediaSource.Factory(dataSource).createMediaSource(item)
+        }
+        player.setMediaSource(source)
+        player.prepare()
+    }
+
+    /**
+     * Starts re-resolving the channel's signed link from its source page.
+     * Returns false when the channel has no source page or its refresh
+     * budget is used up, so callers fall back to a manual error.
+     */
+    fun startLinkRefresh(note: String, blocking: Boolean): Boolean {
+        val target = latestChannel
+        val page = target.pageUrl.trim()
+        if (!page.startsWith("http://") && !page.startsWith("https://")) return false
+        if (resolving || refreshAttempts >= MAX_LINK_REFRESHES) return false
+        refreshAttempts++
+        resolveGeneration++
+        resolving = true
+        refreshBlocking = blocking
+        statusNote = note
+        if (blocking) {
+            error = null
+            buffering = true
+            slow = false
+        }
+        return true
+    }
+
     fun retryPlayback() {
         // Clear the previous error state too; otherwise the error screen stays
         // on top of a retried stream that is actually loading again.
         error = null
+        pendingError = null
         buffering = true
         slow = false
+        statusNote = null
+        autoRetries = 0
+        refreshAttempts = 0
+        val target = channel
+        if (StreamUrlExpiry.isExpired(target.url, System.currentTimeMillis(), leewayMillis = LINK_REFRESH_LEEWAY_MS) &&
+            startLinkRefresh("Stream link expired. Getting a fresh link…", blocking = true)
+        ) {
+            try {
+                player.stop()
+            } catch (_: Throwable) {
+            }
+            return
+        }
+        preparedUrl = target.url
         player.playWhenReady = true
         try {
             player.stop()
@@ -143,15 +259,23 @@ fun PlayerScreen(
         playerView.player = player
         player.addListener(object : Player.Listener {
             override fun onPlayerError(e: PlaybackException) {
+                // Recovery (link refresh or a short retry backoff) is decided
+                // asynchronously so the listener itself stays cheap.
                 buffering = false
-                error = friendlyPlaybackError(e)
+                pendingError = e
+                errorTick++
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
+                // stop() while waiting for a fresh link must keep the spinner
+                // (and its "getting a fresh link" note) on screen.
+                if (playbackState == Player.STATE_IDLE && resolving && statusNote != null) return
                 buffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
                     error = null
                     slow = false
+                    autoRetries = 0
+                    refreshAttempts = 0
                 }
             }
 
@@ -181,41 +305,107 @@ fun PlayerScreen(
         onDispose { activity?.pipWanted = false }
     }
 
-    // Player loads once when composable is attached; retry is handled via the Retry button below.
+    // Loads when the composable attaches, when the channel changes, or when
+    // the saved URL is refreshed. A link that is already expired (or about to
+    // expire) is refreshed from its source page before we waste a request on it.
     LaunchedEffect(channel.id, channel.url) {
-        error = null
-        buffering = true
-        slow = false
-        // After ON_PAUSE paused playback, switching channels must resume; the
-        // old source's playWhenReady=false lingered and left the new one frozen.
-        player.playWhenReady = true
-        android.util.Log.i("NooksteadPlayer", "loading " + channel.id + " " + displayTitle(channel))
-        val headers = buildMap {
-            if (channel.referer.isNotEmpty()) put("Referer", channel.referer)
-            if (channel.origin.isNotEmpty()) put("Origin", channel.origin)
+        val target = channel
+        if (StreamUrlExpiry.isExpired(target.url, System.currentTimeMillis(), leewayMillis = LINK_REFRESH_LEEWAY_MS) &&
+            startLinkRefresh("Stream link expired. Getting a fresh link…", blocking = true)
+        ) {
+            return@LaunchedEffect
         }
-        val dataSource = DefaultHttpDataSource.Factory()
-            .setAllowCrossProtocolRedirects(true)
-            .setUserAgent("Nookstead-Player-Mobile/$APP_VERSION")
-            .apply { if (headers.isNotEmpty()) setDefaultRequestProperties(headers) }
+        preparePlayback(target)
+    }
 
-        val item = MediaItem.fromUri(channel.url)
-        val source = when (channel.type.uppercase()) {
-            "HLS" -> HlsMediaSource.Factory(dataSource).createMediaSource(item)
-            "DASH" -> DashMediaSource.Factory(dataSource).createMediaSource(item)
-            else -> ProgressiveMediaSource.Factory(dataSource).createMediaSource(item)
+    // Reacts to ExoPlayer errors: expired/refused signed links are refreshed
+    // from the source page, brief network hiccups are retried automatically,
+    // and only a persistent failure surfaces the Retry / Back to library UI.
+    LaunchedEffect(errorTick, channel.id) {
+        val e = pendingError ?: return@LaunchedEffect
+        pendingError = null
+        val target = latestChannel
+        val status = httpStatusOf(e)
+        val tokenProblem = status == 401 || status == 403 || status == 410
+        val expired = StreamUrlExpiry.isExpired(target.url, System.currentTimeMillis(), leewayMillis = LINK_REFRESH_LEEWAY_MS)
+        val hasPage = run {
+            val p = target.pageUrl.trim()
+            p.startsWith("http://") || p.startsWith("https://")
         }
-        player.setMediaSource(source)
-        player.prepare()
+        if (hasPage && (tokenProblem || expired)) {
+            if (resolving) {
+                // A background refresh is already under way; wait for it
+                // instead of failing on a link we know is being replaced.
+                refreshBlocking = true
+                error = null
+                buffering = true
+                slow = false
+                try {
+                    player.stop()
+                } catch (_: Throwable) {
+                }
+                return@LaunchedEffect
+            }
+            if (startLinkRefresh("Stream link expired. Getting a fresh link…", blocking = true)) {
+                try {
+                    player.stop()
+                } catch (_: Throwable) {
+                }
+                return@LaunchedEffect
+            }
+        }
+        if (isTransientPlaybackError(e) && autoRetries < MAX_AUTO_RETRIES) {
+            autoRetries++
+            error = null
+            buffering = true
+            slow = false
+            statusNote = "Connection interrupted. Reconnecting ($autoRetries/$MAX_AUTO_RETRIES)…"
+            delay(if (autoRetries == 1) 1_500L else 4_000L)
+            statusNote = null
+            preparedUrl = target.url
+            player.playWhenReady = true
+            try {
+                player.stop()
+                player.prepare()
+            } catch (_: Throwable) {
+                error = "Could not restart playback. Close and open the channel again."
+            }
+            return@LaunchedEffect
+        }
+        statusNote = null
+        buffering = false
+        error = when {
+            tokenProblem && hasPage && StreamUrlExpiry.expiresAtMillis(target.url) != null ->
+                "This stream's temporary link expired and its source page didn't provide a fresh one. Tap Retry in a moment."
+            tokenProblem && hasPage ->
+                "The stream refused the link (HTTP $status). Tap Retry to fetch a fresh link from the channel's page."
+            tokenProblem && StreamUrlExpiry.expiresAtMillis(target.url) != null ->
+                "This stream's temporary link expired. Open the channel's page and save it again to get a new link."
+            else -> friendlyPlaybackError(e)
+        }
+    }
+
+    // While playing, refresh shortly before a signed link expires so playback
+    // doesn't stall on a 403. Playback keeps running during the refresh; if it
+    // fails, the normal error path above takes over once the link truly expires.
+    LaunchedEffect(channel.id, channel.url, resolving) {
+        if (resolving) return@LaunchedEffect
+        val expiresAt = StreamUrlExpiry.expiresAtMillis(channel.url) ?: return@LaunchedEffect
+        val waitMs = expiresAt - System.currentTimeMillis() - LINK_REFRESH_LEEWAY_MS
+        if (waitMs <= 0L) return@LaunchedEffect
+        delay(waitMs)
+        if (!resolving) {
+            startLinkRefresh("Refreshing stream link…", blocking = false)
+        }
     }
 
     // A stream that never starts should say so and offer Retry instead of
     // spinning forever with no way out.
-    LaunchedEffect(buffering, error, channel.id) {
+    LaunchedEffect(buffering, error, channel.id, resolving) {
         slow = false
-        if (buffering && error == null) {
+        if (buffering && error == null && !resolving) {
             delay(12_000)
-            if (buffering && error == null) slow = true
+            if (buffering && error == null && !resolving) slow = true
         }
     }
 
@@ -246,6 +436,52 @@ fun PlayerScreen(
 
     Box(modifier = modifier.background(Color.Black)) {
         AndroidView(factory = { playerView }, modifier = Modifier.fillMaxSize())
+
+        // Off-screen WebView that re-opens the channel's source page to obtain
+        // a fresh signed stream link. It is only composed while resolving.
+        if (resolving) {
+            val target = channel
+            HiddenStreamResolver(
+                pageUrl = target.pageUrl,
+                targetUrl = target.url,
+                targetType = target.type,
+                generation = resolveGeneration,
+                timeoutMs = LINK_REFRESH_TIMEOUT_MS,
+                onResolved = { fresh ->
+                    if (latestChannel.id == target.id) {
+                        resolving = false
+                        refreshBlocking = false
+                        statusNote = null
+                        error = null
+                        buffering = true
+                        slow = false
+                        // Updates the library in place (same channel id); the
+                        // new URL recomposes this screen and reloads ExoPlayer.
+                        onRefreshUrl(target.id, fresh)
+                    }
+                },
+                onFailed = {
+                    if (latestChannel.id == target.id) {
+                        resolving = false
+                        statusNote = null
+                        if (refreshBlocking) {
+                            refreshBlocking = false
+                            try {
+                                player.stop()
+                            } catch (_: Throwable) {
+                            }
+                            buffering = false
+                            error = if (StreamUrlExpiry.isExpired(target.url, System.currentTimeMillis())) {
+                                "This stream's temporary link expired and its page didn't provide a fresh one. Tap Retry in a moment."
+                            } else {
+                                "Couldn't fetch a fresh stream link from the channel's page. Tap Retry to try again."
+                            }
+                        }
+                    }
+                },
+                modifier = Modifier.size(1.dp)
+            )
+        }
 
         // Tap anywhere toggles the controls; it sits below them in the stack.
         if (!inPip) {
@@ -278,17 +514,18 @@ fun PlayerScreen(
 
         if (buffering && error == null && !inPip) {
             Column(
-                modifier = Modifier.align(Alignment.Center),
+                modifier = Modifier.align(Alignment.Center).padding(horizontal = 28.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 CircularProgressIndicator(color = Color.White)
                 Spacer(Modifier.height(12.dp))
                 Text(
-                    if (slow) "Still loading…" else "Loading…",
+                    statusNote ?: if (slow) "Still loading…" else "Loading…",
                     style = MaterialTheme.typography.bodyMedium,
-                    color = Color.White
+                    color = Color.White,
+                    textAlign = TextAlign.Center
                 )
-                if (slow) {
+                if (slow && !resolving) {
                     Spacer(Modifier.height(6.dp))
                     Text(
                         "The stream is slow or blocked. Check the connection or retry.",
@@ -394,6 +631,32 @@ fun PlayerScreen(
             }
         }
     }
+}
+
+/** HTTP status behind an ExoPlayer error, or 0 when the error has none. */
+private fun httpStatusOf(e: PlaybackException): Int {
+    var cause: Throwable? = e
+    var depth = 0
+    while (cause != null && depth < 8) {
+        if (cause is HttpDataSource.InvalidResponseCodeException) return cause.responseCode
+        cause = cause.cause
+        depth++
+    }
+    return 0
+}
+
+/** Network hiccups and server-side 5xx responses are worth a quiet retry. */
+private fun isTransientPlaybackError(e: PlaybackException): Boolean = when (e.errorCode) {
+    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+    PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+    PlaybackException.ERROR_CODE_TIMEOUT,
+    PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW -> true
+    PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> {
+        val status = httpStatusOf(e)
+        status >= 500 || status == 0
+    }
+    else -> false
 }
 
 private fun friendlyPlaybackError(e: PlaybackException): String = when (e.errorCode) {

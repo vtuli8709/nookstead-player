@@ -23,6 +23,18 @@ class StreamHealthChecker(
         if (url.isEmpty()) {
             return Health(state = STATE_DOWN, checkedAt = checkedAt, httpStatus = 0, reason = "no URL")
         }
+        // A signed link that has already expired will answer 403 even though the
+        // stream is fine. Playback refreshes it from `pageUrl`; do not turn that
+        // into a permanent "restricted" result that hides the channel.
+        if (channel.pageUrl.isNotBlank() && StreamUrlExpiry.isExpired(url, System.currentTimeMillis())) {
+            return Health(
+                state = STATE_UNKNOWN,
+                checkedAt = checkedAt,
+                httpStatus = 0,
+                kind = "",
+                reason = "link expired; plays with a fresh link"
+            )
+        }
         return try {
             val status = probe(url, channel)
             val state = when {
@@ -88,5 +100,6 @@ class StreamHealthChecker(
         // Matches the desktop schema's health states (Health.STATES).
         const val STATE_DOWN = "down"
         const val STATE_RESTRICTED = "restricted"
+        const val STATE_UNKNOWN = "unknown"
     }
 }

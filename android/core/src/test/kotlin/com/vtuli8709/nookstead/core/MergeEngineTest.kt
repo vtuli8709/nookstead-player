@@ -259,6 +259,48 @@ class MergeEngineTest {
     }
 
     @Test
+    fun updateStreamLinkKeepsIdentityAndClearsOldHealth() {
+        val before = MergeEngine.migrate(
+            listOf(
+                ch(
+                    id = "chan-1",
+                    url = "https://cdn.example.com/live.m3u8?expires=100",
+                    updatedAt = t1,
+                    health = Health(state = "restricted", checkedAt = t2, httpStatus = 403)
+                )
+            )
+        ).channels.first().copy(pageUrl = "https://page.example/watch", referer = "https://page.example/watch")
+        val library = Library(channels = listOf(before))
+        val now = System.currentTimeMillis()
+        val updated = MergeEngine.updateStreamLink(
+            library,
+            "chan-1",
+            "https://cdn.example.com/live.m3u8?expires=200",
+            nowMillis = now
+        )
+        val channel = updated.channels.single()
+        assertEquals("chan-1", channel.id)
+        assertEquals("https://cdn.example.com/live.m3u8?expires=200", channel.url)
+        assertEquals("https://page.example/watch", channel.pageUrl)
+        assertEquals(Schema.formatMillis(now), channel.updatedAt)
+        assertNull(channel.health)
+    }
+
+    @Test
+    fun updateStreamLinkLeavesTombstonesAndNoOpsAlone() {
+        val dead = ch(id = "dead", deletedAt = t2, updatedAt = t2)
+        val library = MergeEngine.migrate(listOf(dead))
+        val unchanged = MergeEngine.updateStreamLink(
+            library,
+            "dead",
+            "https://cdn.example.com/new.m3u8",
+            nowMillis = System.currentTimeMillis()
+        )
+        assertTrue(unchanged.channels.single().deletedAt != null)
+        assertEquals(dead.url, unchanged.channels.single().url)
+    }
+
+    @Test
     fun clearProducesAnEmptyV1Library() {
         val cleared = MergeEngine.clear()
         assertEquals(Schema.VERSION, cleared.schemaVersion)

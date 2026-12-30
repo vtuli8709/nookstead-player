@@ -1,0 +1,6 @@
+0.2.6
+- Fixed saved IPTV channels (CricHD and similar) dying a few minutes after they were saved: their links carry short-lived signed tokens (~10 minutes). The player now detects an expired token and re-resolves a fresh link from the channel's saved source page, updating the existing channel in place (same id, title and category) instead of requiring a re-save.
+- Channels with an expired link no longer get reported as "restricted" by health checks; they show a "LINK EXPIRED" badge and are refreshed automatically from their page.
+- Re-saving or refreshing a stream from the browser now updates the existing channel instead of adding a duplicate.
+- Transient network errors during playback are retried automatically (up to 2 short retries); persistent failures show Retry/Back to library.
+- Added unit tests for signed-link expiry parsing, in-place link updates, expired-link health behavior and mirror-host manifest matching.

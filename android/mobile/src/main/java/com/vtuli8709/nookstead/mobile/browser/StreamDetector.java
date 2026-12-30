@@ -72,19 +72,71 @@ public final class StreamDetector {
     }
 
     /**
-     * Focus-mode canonical key: collapse duplicate signed URLs of the same HLS/DASH manifest.
-     * Direct video files keep their full URL (signatures often select different renditions).
+     * Identity of the manifest ignoring its query string (tokens/expiry).
+     * Signed URLs for the same stream keep the same origin and path while
+     * `md5`/`expires`/`token` change on every refresh.
      */
+    public static String refreshKey(String url) {
+        if (!isHttp(url)) return "";
+        String origin = originOf(url);
+        if (origin.isEmpty()) return "";
+        return origin + pathOf(url);
+    }
+
+    /**
+     * True when two saved URLs refer to the same stream. HLS/DASH manifests
+     * match by origin + path (so a fresh signature replaces an expired one);
+     * direct media keeps the full URL because queries may select a rendition.
+     */
+    public static boolean sameStream(String urlA, String typeA, String urlB, String typeB) {
+        if (urlA == null || urlB == null) return false;
+        String a = urlA.trim();
+        String b = urlB.trim();
+        if (a.isEmpty() || b.isEmpty()) return false;
+        String ta = typeA == null ? "" : typeA.trim().toUpperCase(Locale.ROOT);
+        String tb = typeB == null ? "" : typeB.trim().toUpperCase(Locale.ROOT);
+        if ((HLS.equals(ta) || DASH.equals(ta)) && ta.equals(tb)) {
+            String ka = refreshKey(a);
+            String kb = refreshKey(b);
+            return !ka.isEmpty() && ka.equals(kb);
+        }
+        return a.equals(b);
+    }
+
+    /**
+     * True when two manifest URLs have the same path (ignoring host, scheme and
+     * query). Mirror hosts such as mz01.example.com and mz02.example.com serve
+     * the same stream at the same path, and a page may hand out either one.
+     */
+    public static boolean sameManifestPath(String urlA, String urlB) {
+        if (!isHttp(urlA) || !isHttp(urlB)) return false;
+        String pa = pathOf(urlA).toLowerCase(Locale.ROOT);
+        String pb = pathOf(urlB).toLowerCase(Locale.ROOT);
+        if (pa.isEmpty() || !pa.equals(pb)) return false;
+        return !pa.equals("/");
+    }
+
+    /**
+     * True when [candidateUrl] can be saved as the fresh link for [targetUrl].
+     * HLS/DASH manifests may move between mirror hosts, so they match on path
+     * and stream kind; direct media keeps the full URL because queries select
+     * the rendition.
+     */
+    public static boolean sameRefreshTarget(String candidateUrl, String targetUrl, String type) {
+        if (!isHttp(candidateUrl) || !isHttp(targetUrl)) return false;
+        String t = type == null ? "" : type.trim().toUpperCase(Locale.ROOT);
+        if (HLS.equals(t) || DASH.equals(t)) {
+            String ct = classify(candidateUrl, "");
+            if (HLS.equals(t) && !(HLS.equals(ct) || OTHER.equals(ct))) return false;
+            if (DASH.equals(t) && !(DASH.equals(ct) || OTHER.equals(ct))) return false;
+            return sameManifestPath(candidateUrl, targetUrl);
+        }
+        return candidateUrl.trim().equals(targetUrl.trim());
+    }
+
     public static String canonicalKey(String url, String type) {
         if (HLS.equals(type) || DASH.equals(type)) {
-            String origin = originOf(url);
-            String path = stripQueryFragment(url);
-            int scheme = path.indexOf("://");
-            if (scheme >= 0) {
-                int slash = path.indexOf('/', scheme + 3);
-                path = slash >= 0 ? path.substring(slash) : "/";
-            }
-            return type + ":" + origin + path;
+            return type + ":" + refreshKey(url);
         }
         return type + ":" + url;
     }

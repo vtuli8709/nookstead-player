@@ -46,7 +46,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicInteger
 
-const val APP_VERSION = "0.2.5"
+const val APP_VERSION = "0.2.6"
 
 /** App state shared by the phone composables. */
 class NooksteadAppState(context: Context) {
@@ -458,10 +458,16 @@ class NooksteadAppState(context: Context) {
         require(cleanUrl.startsWith("http://") || cleanUrl.startsWith("https://")) { "No stream link found" }
         val page = pageUrl.trim().substringBefore('#')
         val cleanType = type.trim().uppercase()
+        val cleanOrigin = if (page.isNotEmpty()) {
+            com.vtuli8709.nookstead.mobile.browser.StreamDetector.originOf(page)
+        } else {
+            com.vtuli8709.nookstead.mobile.browser.StreamDetector.originOf(cleanUrl)
+        }
         val cleanTitle = title.trim().take(160).ifEmpty {
             com.vtuli8709.nookstead.mobile.browser.StreamDetector.defaultTitleFor(cleanUrl, cleanType)
         }
-        val now = Schema.nowIso()
+        val nowMs = System.currentTimeMillis()
+        val now = Schema.formatMillis(nowMs)
         val channel = Channel(
             id = Schema.newId(),
             url = cleanUrl,
@@ -471,23 +477,72 @@ class NooksteadAppState(context: Context) {
             pageUrl = page,
             type = cleanType,
             referer = page,
-            origin = if (page.isNotEmpty()) {
-                com.vtuli8709.nookstead.mobile.browser.StreamDetector.originOf(page)
-            } else {
-                com.vtuli8709.nookstead.mobile.browser.StreamDetector.originOf(cleanUrl)
-            },
+            origin = cleanOrigin,
             source = source,
             savedAt = now,
             updatedAt = now
         )
-        var saved = channel
-        updateLibrary { lib ->
-            val next = MergeEngine.upsert(lib, channel)
-            val idx = MergeEngine.findIndex(next.channels, channel.url)
-            if (idx >= 0) saved = next.channels[idx]
-            next
+        // HLS/DASH pages hand out a fresh signed URL for the same manifest on
+        // every visit. Reuse the existing channel (keeping its id, title and
+        // category) instead of adding a duplicate each time the link renews.
+        var matchedId: String? = null
+        val next = updateLibrary { lib ->
+            val match = lib.channels.firstOrNull { existing ->
+                if (existing.deletedAt != null) return@firstOrNull false
+                val same = com.vtuli8709.nookstead.mobile.browser.StreamDetector.sameStream(
+                    existing.url, existing.type, cleanUrl, cleanType
+                )
+                if (same) return@firstOrNull true
+                // The same channel can be served from a mirror host (mz01/mz02)
+                // at the same manifest path. Treat it as the same channel when
+                // the source page or the title matches too.
+                (existing.type.trim().uppercase() == cleanType) &&
+                    (cleanType == "HLS" || cleanType == "DASH") &&
+                    com.vtuli8709.nookstead.mobile.browser.StreamDetector.sameManifestPath(
+                        existing.url, cleanUrl
+                    ) && (
+                        (page.isNotEmpty() && existing.pageUrl.trim() == page) ||
+                            existing.title.trim().equals(cleanTitle, ignoreCase = true)
+                        )
+            }
+            if (match != null) {
+                matchedId = match.id
+                MergeEngine.updateStreamLink(
+                    lib,
+                    match.id,
+                    cleanUrl,
+                    pageUrl = page,
+                    referer = page,
+                    origin = cleanOrigin,
+                    nowMillis = nowMs
+                )
+            } else {
+                MergeEngine.upsert(lib, channel, nowMs)
+            }
         }
-        return saved
+        return matchedId?.let { id -> next.channels.firstOrNull { it.id == id } }
+            ?: next.channels.firstOrNull {
+                Schema.normalizeUrl(it.url) == Schema.normalizeUrl(cleanUrl)
+            }
+            ?: channel
+    }
+
+    /**
+     * Stores a freshly resolved signed stream URL on an existing channel,
+     * keeping its id and user edits so sync updates the same record elsewhere.
+     * Returns the updated channel, or null when it is gone or not refreshable.
+     */
+    suspend fun refreshChannelLink(identity: String, newUrl: String): Channel? {
+        var targetId: String? = null
+        val next = updateLibrary { lib ->
+            val current = lib.channels.firstOrNull {
+                it.id == identity || Schema.normalizeUrl(it.url) == Schema.normalizeUrl(identity)
+            } ?: return@updateLibrary lib
+            if (current.deletedAt != null || current.pageUrl.isBlank()) return@updateLibrary lib
+            targetId = current.id
+            MergeEngine.updateStreamLink(lib, current.id, newUrl)
+        }
+        return targetId?.let { id -> next.channels.firstOrNull { it.id == id } }
     }
 
     private fun extractSharedUrl(text: String): String =

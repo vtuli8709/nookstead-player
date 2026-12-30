@@ -302,6 +302,56 @@ object MergeEngine {
         return Library(Schema.VERSION, finalize(channels, nowMillis))
     }
 
+    /**
+     * Updates a channel's playable URL in place after a temporary signed link
+     * expired and was re-resolved from its source page. The id, title, category
+     * and savedAt survive, so other devices update the same record on sync.
+     * Health is cleared because the old 403/expired result no longer applies.
+     */
+    fun updateStreamLink(
+        library: Library,
+        identity: String?,
+        newUrl: String,
+        pageUrl: String? = null,
+        referer: String? = null,
+        origin: String? = null,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Library {
+        val base = migrate(library.channels, nowMillis)
+        val cleanUrl = Schema.str(newUrl, 2000)
+        if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) return base
+        val channels = base.channels.toMutableList()
+        val index = findIndex(channels, identity)
+        if (index < 0) return base
+        val current = channels[index]
+        if (current.deletedAt != null) return base
+        val cleanPage = pageUrl?.trim()?.substringBefore('#')?.takeIf {
+            it.startsWith("http://") || it.startsWith("https://")
+        }.orEmpty()
+        val cleanReferer = referer?.trim()?.takeIf {
+            it.startsWith("http://") || it.startsWith("https://")
+        }.orEmpty()
+        val cleanOrigin = origin?.trim()?.takeIf {
+            it.startsWith("http://") || it.startsWith("https://")
+        }.orEmpty()
+        val nextPage = cleanPage.ifEmpty { current.pageUrl }
+        val nextReferer = cleanReferer.ifEmpty { current.referer }
+        val nextOrigin = cleanOrigin.ifEmpty { current.origin }
+        if (cleanUrl == current.url && nextPage == current.pageUrl &&
+            nextReferer == current.referer && nextOrigin == current.origin &&
+            current.health == null
+        ) return base
+        channels[index] = current.copy(
+            url = cleanUrl,
+            pageUrl = nextPage,
+            referer = nextReferer,
+            origin = nextOrigin,
+            updatedAt = Schema.formatMillis(nowMillis),
+            health = null
+        )
+        return Library(Schema.VERSION, finalize(channels, nowMillis))
+    }
+
     fun setCategory(
         library: Library,
         identity: String?,

@@ -1712,7 +1712,13 @@ fun BrowserScreen(
                                 saved = state.library.channels.any { channel ->
                                     channel.deletedAt == null &&
                                         (channel.url == candidate.url ||
-                                            Schema.normalizeUrl(channel.url) == Schema.normalizeUrl(candidate.url))
+                                            Schema.normalizeUrl(channel.url) == Schema.normalizeUrl(candidate.url) ||
+                                            StreamDetector.sameStream(
+                                                channel.url, channel.type, candidate.url, candidate.type.orEmpty()
+                                            ) ||
+                                            StreamDetector.sameRefreshTarget(
+                                                candidate.url, channel.url, channel.type
+                                            ))
                                 },
                                 onPlay = {
                                     val fresh = tab.holder.session.get(candidate.key) ?: candidate

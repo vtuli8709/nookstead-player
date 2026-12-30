@@ -25,9 +25,9 @@ Get the latest files from [Releases](https://github.com/vtuli8709/nookstead-play
 | App | File | Version |
 |---|---|---|
 | Windows x64 desktop | `Nookstead-Player-1.0.4-Setup-x64.exe` | 1.0.4 |
-| Android phone (signed release) | `nookstead-player-0.2.5.apk` | 0.2.5 (versionCode 7) |
+| Android phone (signed release) | `nookstead-player-0.2.6.apk` | 0.2.6 (versionCode 8) |
 | Fire TV / Android TV | `Nookstead-Player-0.1.0-firetv.apk` | 0.1.0 (versionCode 1) |
-| Phone update feed | `android.json` | 0.2.5 |
+| Phone update feed | `android.json` | 0.2.6 |
 | Desktop update feed | `latest.yml` | 1.0.4 |
 
 `SHA256SUMS.txt` contains the SHA-256 checksum of every asset. Verify with

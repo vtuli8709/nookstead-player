@@ -61,6 +61,33 @@ class StreamHealthCheckerTest {
     }
 
     @Test
+    fun anExpiredRefreshableLinkStaysUnknownInsteadOfRestricted() {
+        val health = StreamHealthChecker().check(
+            Channel(
+                url = "http://127.0.0.1:1/stream.m3u8?expires=1000000000",
+                title = "Signed",
+                pageUrl = "https://page.example/watch"
+            )
+        )
+        assertEquals(StreamHealthChecker.STATE_UNKNOWN, health.state)
+        assertEquals(0, health.httpStatus)
+        assertTrue(health.reason.contains("expired"))
+    }
+
+    @Test
+    fun anExpiredLinkWithoutASourcePageStillProbesTheServer() {
+        serve { exchange -> respond(exchange, 403, "no") }
+        val health = StreamHealthChecker().check(
+            Channel(
+                url = url() + "?expires=1000000000",
+                title = "Signed, no page"
+            )
+        )
+        assertEquals(StreamHealthChecker.STATE_RESTRICTED, health.state)
+        assertEquals(403, health.httpStatus)
+    }
+
+    @Test
     fun anUnreachableHostIsOfflineWithoutAStatus() {
         val health = StreamHealthChecker(connectTimeoutMs = 800).check(
             Channel(url = "http://127.0.0.1:1/never.m3u8", title = "Nobody")

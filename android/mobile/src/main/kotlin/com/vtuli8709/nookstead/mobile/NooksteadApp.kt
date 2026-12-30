@@ -74,6 +74,7 @@ import com.journeyapps.barcodescanner.ScanOptions
 import com.vtuli8709.nookstead.core.Schema
 import com.vtuli8709.nookstead.core.expiry.ChannelExpiry
 import com.vtuli8709.nookstead.core.health.StreamHealthChecker
+import com.vtuli8709.nookstead.core.health.StreamUrlExpiry
 import com.vtuli8709.nookstead.core.model.Channel
 import com.vtuli8709.nookstead.core.sync.JoinPayload
 import com.vtuli8709.nookstead.core.sync.JoinQr
@@ -837,6 +838,9 @@ private fun LibraryScreen(state: NooksteadAppState, pendingPlayId: String? = nul
             onClose = { playingId = null },
             onNext = { switchChannel(1) },
             onPrev = { switchChannel(-1) },
+            onRefreshUrl = { id, url ->
+                scope.launch { state.refreshChannelLink(id, url) }
+            },
             modifier = if (playerExpanded) {
                 Modifier.fillMaxSize()
             } else {
@@ -982,13 +986,18 @@ private fun ChannelRow(
             }
             Column(horizontalAlignment = Alignment.End) {
                 val health = channel.health
-                when (health?.state) {
-                    StreamHealthChecker.STATE_LIVE -> Text(
+                when {
+                    StreamUrlExpiry.isExpired(channel.url, System.currentTimeMillis()) -> Text(
+                        "⟳ LINK EXPIRED",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFFFFB300)
+                    )
+                    health?.state == StreamHealthChecker.STATE_LIVE -> Text(
                         "● LIVE",
                         style = MaterialTheme.typography.bodySmall,
                         color = Color(0xFF4CAF50)
                     )
-                    StreamHealthChecker.STATE_DOWN -> Text(
+                    health?.state == StreamHealthChecker.STATE_DOWN -> Text(
                         "● OFFLINE",
                         style = MaterialTheme.typography.bodySmall,
                         color = Color(0xFF9AA3B2)

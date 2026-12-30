@@ -4,7 +4,7 @@ Kotlin project for the Android phone (`:mobile`) and Fire TV (`:tv`) apps,
 sharing a `:core` module that mirrors the desktop library schema and merge
 rules.
 
-Current source (0.2.5 phone / 0.1.0 Fire TV): LAN pairing and sync (6-digit
+Current source (0.2.6 phone / 0.1.0 Fire TV): LAN pairing and sync (6-digit
 code or QR), optional cloud sync (Supabase, off by default), JSON file
 export/import, channel editing, live/expired/restricted health handling
 (expired channels are hidden, deletion is explicit), an in-app capture browser

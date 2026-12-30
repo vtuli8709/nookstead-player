@@ -26,7 +26,7 @@ Status: 2026-12-29
 **Decision for 0.2.5: Option B below was chosen and completed** - a new durable
 key was generated because the old keystore could not be opened and no
 release-signed installs were known to exist. Use the `nookstead-release-0.2.5`
-key for every later release.
+key for every later release, including 0.2.6 and beyond.
 
 ## 1. Choose the signing key
 
